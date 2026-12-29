@@ -7,6 +7,7 @@ const { catalogCache } = require('../../src/cache/ttlCache');
 afterEach(() => {
   nock.cleanAll();
   catalogCache.clear(); // catalogCache is a module-level singleton — tests must not leak state
+  catalog.clearCircuitBreakers();
 });
 
 const SEARCH_HTML = `
@@ -168,7 +169,7 @@ describe('catalog (Problem A)', () => {
       .get('/index/share_link')
       .query({ id: '42', type: '1' })
       .reply(200, { code: 1, msg: 'success', data: { link: 'https://www.febbox.com/share/ZzYyXxWw' } });
-    nock('https://www.febbox.com').get('/share/ZzYyXxWw').reply(200, '<html>alive</html>');
+    nock('https://www.febcloud.com').get('/share/ZzYyXxWw').reply(200, '<html>alive</html>');
 
     const key = await catalog.resolveShareKeyForTitle({ tmdbId: '1', tmdbType: 'movie', title: 'Example Movie', year: 2020 });
     expect(key).toBe('ZzYyXxWw');
@@ -189,10 +190,7 @@ describe('catalog (Problem A)', () => {
       .get('/index/share_link')
       .query({ id: '1', type: '1' })
       .reply(200, { code: 1, msg: 'success', data: { link: 'https://www.febbox.com/share/DeadShare' } });
-    // Dead share: share_link succeeds but the share page itself 404s, and
-    // the refresh-and-retry attempt (skipCache:true) returns the same dead
-    // link again — so this candidate is exhausted and the next is tried.
-    nock('https://www.febbox.com').get('/share/DeadShare').times(2).reply(404);
+    nock('https://www.febcloud.com').get('/share/DeadShare').times(2).reply(404);
     nock('https://www.showbox.media')
       .get('/index/share_link')
       .query({ id: '1', type: '1' })
@@ -203,7 +201,7 @@ describe('catalog (Problem A)', () => {
       .get('/index/share_link')
       .query({ id: '2', type: '1' })
       .reply(200, { code: 1, msg: 'success', data: { link: 'https://www.febbox.com/share/LiveShare' } });
-    nock('https://www.febbox.com').get('/share/LiveShare').reply(200, '<html>alive</html>');
+    nock('https://www.febcloud.com').get('/share/LiveShare').reply(200, '<html>alive</html>');
 
     const key = await catalog.resolveShareKeyForTitle({ tmdbId: '1', tmdbType: 'movie', title: 'Example Movie', year: 2020 });
     expect(key).toBe('LiveShare');
@@ -220,10 +218,41 @@ describe('catalog (Problem A)', () => {
       .query({ id: '1', type: '1' })
       .times(2)
       .reply(200, { code: 1, msg: 'success', data: { link: 'https://www.febbox.com/share/AlwaysDead' } });
-    nock('https://www.febbox.com').get('/share/AlwaysDead').times(2).reply(404);
+    nock('https://www.febcloud.com').get('/share/AlwaysDead').times(2).reply(404);
 
     const key = await catalog.resolveShareKeyForTitle({ tmdbId: '1', tmdbType: 'movie', title: 'Example Movie', year: 2020 });
     expect(key).toBeNull();
+  });
+
+  test('resolveShareKeyForTitle resolves via ID proxy -> FebCloud to_share_page when proxyBase is configured', async () => {
+    nock('https://proxy.example.test')
+      .get('/api/media/movie/27205')
+      .reply(200, { mid: '4059' });
+    nock('https://www.febcloud.com')
+      .get('/mbp/to_share_page')
+      .query({ box_type: '1', mid: '4059', json: '1' })
+      .reply(200, { code: 1, data: { share_link: 'https://www.febbox.com/share/Bp1Hw1MK' } });
+
+    const key = await catalog.resolveShareKeyForTitle(
+      { tmdbId: '27205', tmdbType: 'movie', title: 'Inception', year: 2010 },
+      { proxyBase: 'https://proxy.example.test/api/media' }
+    );
+    expect(key).toBe('Bp1Hw1MK');
+  });
+
+  test('search trips Cloudflare circuit-breaker on 403 so immediate repeat calls skip network', async () => {
+    const scope = nock('https://www.showbox.media')
+      .get('/search')
+      .query({ keyword: 'Inception' })
+      .reply(403, 'Just a moment...', { 'cf-mitigated': 'challenge' });
+
+    const first = await catalog.search('Inception');
+    expect(first).toEqual([]);
+    expect(scope.isDone()).toBe(true);
+
+    // No second nock interceptor: circuit-breaker must short-circuit without HTTP call
+    const second = await catalog.search('Interstellar');
+    expect(second).toEqual([]);
   });
 
   test('resolveShareKeyForTitle returns null without a title', async () => {

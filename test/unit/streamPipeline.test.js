@@ -23,10 +23,6 @@ function mockDiscoveryChain() {
     .get('/3/find/tt1375666')
     .query(true)
     .reply(200, { movie_results: [{ id: 27205, title: 'Inception', release_date: '2010-07-16' }], tv_results: [] });
-  nock('https://api.themoviedb.org')
-    .get('/3/movie/27205/alternative_titles')
-    .query(true)
-    .reply(200, { titles: [] });
   nock('https://www.showbox.media')
     .get('/search')
     .query({ keyword: 'Inception' })
@@ -38,15 +34,15 @@ function mockDiscoveryChain() {
     .get('/index/share_link')
     .query({ id: '4059', type: '1' })
     .reply(200, { code: 1, msg: 'success', data: { link: 'https://www.febbox.com/share/Bp1Hw1MK' } });
-  nock('https://www.febbox.com').get('/share/Bp1Hw1MK').reply(200, '<html>alive</html>');
+  nock('https://www.febcloud.com').get('/share/Bp1Hw1MK').reply(200, '<html>alive</html>');
 }
 
 function mockFebboxFileWithBothQualities() {
-  nock('https://www.febbox.com')
+  nock('https://www.febcloud.com')
     .get('/file/file_share_list')
     .query(true)
     .reply(200, { data: { file_list: [{ fid: 1, file_name: 'Inception.2010.mkv', is_dir: false }] } });
-  nock('https://www.febbox.com')
+  nock('https://www.febcloud.com')
     .get('/console/video_quality_list')
     .query((q) => q.fid === '1')
     .reply(200, {
@@ -155,11 +151,11 @@ describe('full stream pipeline: direct vs experimental-hls playback modes', () =
 
   test('an invalid direct-link candidate (disallowed host) never reaches the client, even though the file has no other source', async () => {
     mockDiscoveryChain();
-    nock('https://www.febbox.com')
+    nock('https://www.febcloud.com')
       .get('/file/file_share_list')
       .query(true)
       .reply(200, { data: { file_list: [{ fid: 1, file_name: 'Inception.2010.mkv', is_dir: false }] } });
-    nock('https://www.febbox.com')
+    nock('https://www.febcloud.com')
       .get('/console/video_quality_list')
       .query((q) => q.fid === '1')
       .reply(200, {
@@ -189,11 +185,11 @@ describe('displayMode formatting (real TMDB title "Inception", 2010, via mocked 
   // (2160p here) only ever appears in the filename, never in the quality
   // label itself.
   function mockOrgOnlyFile() {
-    nock('https://www.febbox.com')
+    nock('https://www.febcloud.com')
       .get('/file/file_share_list')
       .query(true)
       .reply(200, { data: { file_list: [{ fid: 1, file_name: 'Inception.2010.2160p.mkv', is_dir: false }] } });
-    nock('https://www.febbox.com')
+    nock('https://www.febcloud.com')
       .get('/console/video_quality_list')
       .query((q) => q.fid === '1')
       .reply(200, {
@@ -203,6 +199,32 @@ describe('displayMode formatting (real TMDB title "Inception", 2010, via mocked 
       });
     nock('https://usa7-a1.shegu.net').head('/org.mp4').reply(200, '', { 'content-type': 'video/mp4' });
   }
+
+  test('supports tmdb: IDs directly alongside IMDb tt IDs', async () => {
+    nock('https://api.themoviedb.org')
+      .get('/3/movie/27205')
+      .query(true)
+      .reply(200, { id: 27205, title: 'Inception', release_date: '2010-07-16' });
+    nock('https://www.showbox.media')
+      .get('/search')
+      .query({ keyword: 'Inception' })
+      .reply(200, '<html><body><a href="/movie/m-inception-2010">Inception</a></body></html>');
+    nock('https://www.showbox.media')
+      .get('/movie/m-inception-2010')
+      .reply(200, `<script>$.ajax({url:'/index/share_link',data:{'id':4059,'type':1}})</script>`);
+    nock('https://www.showbox.media')
+      .get('/index/share_link')
+      .query({ id: '4059', type: '1' })
+      .reply(200, { code: 1, msg: 'success', data: { link: 'https://www.febbox.com/share/Bp1Hw1MK' } });
+    nock('https://www.febcloud.com').get('/share/Bp1Hw1MK').reply(200, '<html>alive</html>');
+    mockOrgOnlyFile();
+
+    const token = encodeConfigToken({ febboxToken: 'sometoken12345' }, SECRET);
+    const resp = await request(app).get(`/${token}/stream/movie/tmdb:27205.json`);
+    expect(resp.status).toBe(200);
+    expect(resp.body.streams).toHaveLength(1);
+    expect(resp.body.streams[0].name).toBe('Inception (2010)');
+  });
 
   test('minimal: name is just the resolution, title is empty', async () => {
     mockDiscoveryChain();

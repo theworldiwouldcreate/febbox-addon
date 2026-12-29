@@ -103,14 +103,14 @@ describe('app routes', () => {
   });
 
   test('POST /api/validate-token reports invalid on FebBox 401', async () => {
-    nock('https://www.febbox.com').get('/console/user_cards').query(true).reply(401, {});
+    nock('https://www.febcloud.com').get('/console/user_cards').query(true).reply(401, {});
     const resp = await request(app).post('/api/validate-token').send({ token: 'sometoken12345' });
     expect(resp.status).toBe(200);
     expect(resp.body.isValid).toBe(false);
   });
 
   test('POST /api/validate-token reports valid + quota on success', async () => {
-    nock('https://www.febbox.com')
+    nock('https://www.febcloud.com')
       .get('/console/user_cards')
       .query(true)
       .reply(200, { data: { flow: { traffic_limit_mb: 100, traffic_usage_mb: 10 } } });
@@ -125,11 +125,17 @@ describe('app routes', () => {
     expect(resp.status).toBe(400);
   });
 
-  test('POST /api/create-config issues a config token that does not contain the raw token', async () => {
-    const resp = await request(app).post('/api/create-config').send({ token: 'sometoken12345' });
+  test('POST /api/create-config issues a config token that does not contain the raw token and preserves optional label', async () => {
+    const resp = await request(app).post('/api/create-config').send({ token: 'sometoken12345', label: 'Personal' });
     expect(resp.status).toBe(200);
     expect(resp.body.configToken).toBeDefined();
     expect(resp.body.configToken).not.toContain('sometoken12345');
+    expect(resp.body.label).toBe('Personal');
+
+    const manifestResp = await request(app).get(`/${resp.body.configToken}/manifest.json`);
+    expect(manifestResp.status).toBe(200);
+    expect(manifestResp.body.name).toBe('FebBox Addon (Personal)');
+    expect(manifestResp.body.idPrefixes).toEqual(expect.arrayContaining(['tt', 'tmdb']));
   });
 
   test('no /playlist proxy route remains registered', async () => {

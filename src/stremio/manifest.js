@@ -5,26 +5,24 @@ const pkg = require('../../package.json');
 /**
  * Build the Stremio manifest. No user data embedded — config is per-URL.
  * @param {boolean} isConfigured - true when this manifest was requested
- *   with a URL that already decodes to a valid per-user config token, so
- *   Stremio should offer "Install" directly instead of "Configure" (which
- *   sends the user to the bare config page and drops the token already in
- *   the URL). False for the generic/no-token manifest request.
- * @param {string} [baseUrl] - origin (protocol+host) of the running
- *   server, used to build an absolute logo URL. Omitted in contexts
- *   (like tests) that don't have a real request.
+ *   with a URL that already decodes to a valid per-user config token.
+ * @param {string} [baseUrl] - origin (protocol+host) of the running server.
+ * @param {{label?:string}} [options] - optional custom addon label.
  */
-function buildManifest(isConfigured = false, baseUrl = '') {
+function buildManifest(isConfigured = false, baseUrl = '', options = {}) {
+  const rawLabel = typeof options?.label === 'string' ? options.label.trim().slice(0, 32) : '';
+  const safeSlug = rawLabel ? rawLabel.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 20) : '';
   return {
-    id: 'community.febboxaddon',
+    id: safeSlug ? `community.febboxaddon.${safeSlug}` : 'community.febboxaddon',
     version: pkg.version || '0.1.0',
-    name: 'FebBox Addon',
+    name: rawLabel ? `FebBox Addon (${rawLabel})` : 'FebBox Addon',
     description:
       'Streams movies and TV shows from FebBox\'s catalog, using your own FebBox account to access it. ' +
       'You must supply your own FebBox `ui` token via the configuration page.',
     logo: baseUrl ? `${baseUrl}/assets/icon.png` : undefined,
     resources: ['stream'],
     types: ['movie', 'series'],
-    idPrefixes: ['tt'],
+    idPrefixes: ['tt', 'tmdb'],
     catalogs: [],
     behaviorHints: {
       configurable: true,

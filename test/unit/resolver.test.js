@@ -3,7 +3,7 @@
 const nock = require('nock');
 const resolver = require('../../src/providers/febbox/resolver');
 
-const FEBBOX = 'https://www.febbox.com';
+const FEBBOX = 'https://www.febcloud.com';
 
 afterEach(() => nock.cleanAll());
 
@@ -194,14 +194,11 @@ describe('resolver', () => {
     ).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 
-  test('resolveEpisode filters by season/episode filename match', async () => {
-    // Flat share, no "season N" folders — resolveEpisode's top-level probe
-    // finds nothing to target and falls back to a full scan, which lists
-    // the same (flat) file set again.
+  test('resolveEpisode filters by season/episode filename match without re-fetching top level', async () => {
     nock(FEBBOX)
       .get('/file/file_share_list')
       .query(true)
-      .times(2)
+      .once()
       .reply(200, {
         data: {
           file_list: [
@@ -214,9 +211,9 @@ describe('resolver', () => {
       .get('/console/video_quality_list')
       .query((q) => q.fid === '2')
       .reply(200, {
-        html: '<div class="file_quality" data-url="https://cdn.febbox.com/e2.mp4" data-quality="1080p"></div>',
+        html: '<div class="file_quality" data-url="https://cdn.febcloud.com/e2.mp4" data-quality="1080p"></div>',
       });
-    mockValidHead('https://cdn.febbox.com/e2.mp4');
+    mockValidHead('https://cdn.febcloud.com/e2.mp4');
 
     const streams = await resolver.resolveEpisode({
       token: 'sometoken12345',
@@ -225,14 +222,14 @@ describe('resolver', () => {
       episode: 2,
     });
     expect(streams).toHaveLength(1);
-    expect(streams[0].url).toBe('https://cdn.febbox.com/e2.mp4');
+    expect(streams[0].url).toBe('https://cdn.febcloud.com/e2.mp4');
   });
 
   test('resolveEpisode throws NOT_FOUND when no episode matches', async () => {
     nock(FEBBOX)
       .get('/file/file_share_list')
       .query(true)
-      .times(2)
+      .once()
       .reply(200, { data: { file_list: [{ fid: 1, file_name: 'Show.S01E01.mkv', is_dir: false }] } });
     await expect(
       resolver.resolveEpisode({ token: 'sometoken12345', shareKey: 'abcd1234', season: 5, episode: 5 })
@@ -251,8 +248,6 @@ describe('resolver', () => {
           ],
         },
       });
-    // Only season 1's folder should ever be listed — season 2's file_share_list
-    // is deliberately NOT mocked, so nock would throw if it were called.
     nock(FEBBOX)
       .get('/file/file_share_list')
       .query((q) => q.parent_id === '101')
@@ -277,14 +272,40 @@ describe('resolver', () => {
     expect(streams[0].url).toBe('https://cdn.febbox.com/s1e1.mp4');
   });
 
+  test('resolveFileStreams falls back to /file/player when video_quality_list returns empty', async () => {
+    nock(FEBBOX)
+      .get('/console/video_quality_list')
+      .query((q) => q.fid === '88')
+      .reply(200, { html: '' });
+    nock(FEBBOX)
+      .post('/file/player')
+      .reply(200, {
+        html: '<div class="file_quality" data-url="https://cdn.febcloud.com/player.mp4" data-quality="ORG"></div>',
+      });
+    mockValidHead('https://cdn.febcloud.com/player.mp4');
+
+    const streams = await resolver.resolveFileStreams({
+      token: 'sometoken12345',
+      shareKey: 'abcd1234',
+      fid: '88',
+      fileName: 'Movie.2024.1080p.mkv',
+      fileSize: '2.4 GB',
+    });
+    expect(streams).toHaveLength(1);
+    expect(streams[0].url).toBe('https://cdn.febcloud.com/player.mp4');
+    expect(streams[0].size).toBe('2.4 GB');
+  });
+
   test('extractShareKey parses full URLs and passes through bare keys', () => {
     expect(resolver.extractShareKey('https://www.febbox.com/share/cbaV67Kp')).toBe('cbaV67Kp');
+    expect(resolver.extractShareKey('https://www.febcloud.com/share/cbaV67Kp')).toBe('cbaV67Kp');
     expect(resolver.extractShareKey('cbaV67Kp')).toBe('cbaV67Kp');
     expect(resolver.extractShareKey('not a url or key!!')).toBeNull();
   });
 
-  test('isLikelyVideo filters by extension', () => {
+  test('isLikelyVideo filters by extension and skips samples', () => {
     expect(resolver.isLikelyVideo('a.mkv')).toBe(true);
+    expect(resolver.isLikelyVideo('a.sample.mkv')).toBe(false);
     expect(resolver.isLikelyVideo('a.srt')).toBe(false);
   });
 });

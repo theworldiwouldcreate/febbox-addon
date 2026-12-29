@@ -2,11 +2,12 @@
 
 const cheerio = require('cheerio');
 
-/** Parse a normalized quality label ("1080p", "720p", ...) from free text. Ported from server.js. */
+/** Parse a normalized quality label ("1080p", "720p", ...) from free text. */
 function parseQualityFromLabel(label) {
   if (!label) return 'ORG';
   const l = String(label).toLowerCase();
   if (l.includes('2160p') || l.includes('2160') || l.includes('4k') || l.includes('uhd')) return '2160p';
+  if (l.includes('1440p') || l.includes('1440') || l.includes('2k')) return '1440p';
   if (l.includes('1080p') || l.includes('1080')) return '1080p';
   if (l.includes('720p') || l.includes('720')) return '720p';
   if (l.includes('480p') || l.includes('480')) return '480p';
@@ -16,7 +17,7 @@ function parseQualityFromLabel(label) {
   return 'ORG';
 }
 
-/** Extract codec/audio tags from a filename or version string. Ported from server.js. */
+/** Extract codec/audio tags from a filename or version string. */
 function extractCodecDetails(text) {
   if (!text || typeof text !== 'string') return [];
   const details = new Set();
@@ -52,11 +53,14 @@ function extractCodecDetails(text) {
 
 /** Parse a human size string ("1.2 GB") to bytes, MAX_SAFE_INTEGER if unknown (sorts last). */
 function parseSizeToBytes(sizeString) {
+  if (typeof sizeString === 'number' && Number.isFinite(sizeString) && sizeString > 0) {
+    return Math.floor(sizeString);
+  }
   if (!sizeString || typeof sizeString !== 'string') return Number.MAX_SAFE_INTEGER;
   const s = sizeString.toLowerCase();
   if (s.includes('unknown') || s.includes('n/a')) return Number.MAX_SAFE_INTEGER;
-  const units = { gb: 1024 ** 3, mb: 1024 ** 2, kb: 1024, b: 1 };
-  const match = s.match(/([\d.]+)\s*(gb|mb|kb|b)/);
+  const units = { tb: 1024 ** 4, gb: 1024 ** 3, mb: 1024 ** 2, kb: 1024, b: 1 };
+  const match = s.match(/([\d.]+)\s*(tb|gb|mb|kb|b)/);
   if (match) {
     const value = parseFloat(match[1]);
     const unit = units[match[2]];
@@ -65,7 +69,7 @@ function parseSizeToBytes(sizeString) {
   return Number.MAX_SAFE_INTEGER;
 }
 
-const QUALITY_ORDER = { '2160p': 0, '1080p': 1, '720p': 2, '480p': 3, '360p': 4, ORG: 5 };
+const QUALITY_ORDER = { '2160p': 0, '1440p': 1, '1080p': 2, '720p': 3, '480p': 4, '360p': 5, ORG: 6 };
 
 /** Sort streams best-quality (and largest size) first. */
 function sortStreamsByQuality(streams) {
@@ -78,19 +82,55 @@ function sortStreamsByQuality(streams) {
 }
 
 /**
- * Parse the `.file_quality` HTML fragment returned by
- * /console/video_quality_list into structured link objects. Problem C.
- * @param {string} html
+ * Parse `.file_quality` HTML or `/file/player` JSON/escaped HTML into
+ * structured link objects.
+ * @param {string} raw
  * @returns {Array<{url:string, quality:string, name?:string, size?:string, speed?:string}>}
  */
-function parseQualityListHtml(html) {
-  if (!html || typeof html !== 'string') return [];
-  const $ = cheerio.load(html);
+function parseQualityListHtml(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
   const out = [];
+  const seenUrls = new Set();
+
+  // Check if `/file/player` returned JSON with quality list entries
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const list = Array.isArray(parsed?.data?.list)
+        ? parsed.data.list
+        : Array.isArray(parsed?.list)
+          ? parsed.list
+          : [];
+      for (const q of list) {
+        const url = q?.url || q?.file_url || q?.src;
+        if (!url || typeof url !== 'string' || seenUrls.has(url)) continue;
+        seenUrls.add(url);
+        out.push({
+          url,
+          quality: parseQualityFromLabel(q.quality || q.name || q.label),
+          name: q.name || undefined,
+          size: q.size || q.file_size || undefined,
+        });
+      }
+      if (out.length > 0) return out;
+      if (typeof parsed?.html === 'string') {
+        return parseQualityListHtml(parsed.html);
+      }
+    } catch (e) {
+      // Fall through to HTML parsing
+    }
+  }
+
+  const unescaped = trimmed.replace(/\\u0026/gi, '&').replace(/\\\//g, '/');
+  const $ = cheerio.load(unescaped);
   $('.file_quality').each((_, el) => {
     const $el = $(el);
-    const url = $el.attr('data-url');
+    let url = $el.attr('data-url');
     if (!url) return;
+    if (url.startsWith('//')) url = `https:${url}`;
+    if (seenUrls.has(url)) return;
+    seenUrls.add(url);
     out.push({
       url,
       quality: parseQualityFromLabel($el.attr('data-quality') || $el.find('.name').text()),
@@ -102,16 +142,26 @@ function parseQualityListHtml(html) {
   return out;
 }
 
-/** Match a filename against a season/episode pattern (S01E02, 1x02). Ported/simplified from addon.js conventions. */
-function matchesEpisode(filename, season, episode) {
+/**
+ * Match a filename against a season/episode pattern.
+ * Supports S01E02, S1E2, 1x02, Season 1 Episode 2, and (when inside a
+ * matching season folder) E02 / Ep 02.
+ */
+function matchesEpisode(filename, season, episode, { inSeasonFolder = false } = {}) {
   if (!filename || season == null || episode == null) return false;
-  const s = String(season).padStart(2, '0');
-  const e = String(episode).padStart(2, '0');
+  const sNum = Number(season);
+  const eNum = Number(episode);
+  const s = String(sNum).padStart(2, '0');
+  const e = String(eNum).padStart(2, '0');
   const patterns = [
+    new RegExp(`s0*${sNum}e0*${eNum}(?!\\d)`, 'i'),
     new RegExp(`s${s}e${e}`, 'i'),
-    new RegExp(`\\b${Number(season)}x${e}\\b`, 'i'),
-    new RegExp(`season\\s*${Number(season)}.*episode\\s*${Number(episode)}`, 'i'),
+    new RegExp(`\\b0*${sNum}x0*${eNum}(?!\\d)`, 'i'),
+    new RegExp(`season\\s*0*${sNum}[^a-z0-9]*episode\\s*0*${eNum}(?!\\d)`, 'i'),
   ];
+  if (inSeasonFolder) {
+    patterns.push(new RegExp(`(?:^|[\\s._-])(?:e|ep|episode)\\s*0*${eNum}(?!\\d)`, 'i'));
+  }
   return patterns.some((re) => re.test(filename));
 }
 

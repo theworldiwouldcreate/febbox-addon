@@ -137,6 +137,7 @@ function Step({ last, title, sub, children }) {
 
 export default function App() {
   const [token, setToken] = useState('');
+  const [label, setLabel] = useState('');
   const [showToken, setShowToken] = useState(false);
   const [playbackMode, setPlaybackMode] = useState('direct');
   const [displayMode, setDisplayMode] = useState('standard');
@@ -185,7 +186,7 @@ export default function App() {
       const resp = await fetch('/api/create-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: t, playbackMode, displayMode }),
+        body: JSON.stringify({ token: t, label: label.trim(), playbackMode, displayMode }),
       });
       const data = await resp.json();
       if (data.configToken) {
@@ -200,7 +201,7 @@ export default function App() {
     } finally {
       setInstalling(false);
     }
-  }, [token, playbackMode, displayMode]);
+  }, [token, label, playbackMode, displayMode]);
 
   const copy = useCallback(async () => {
     if (!result) return;
@@ -235,7 +236,7 @@ export default function App() {
             </p>
           </div>
         </div>
-        <div className="notice blue">
+        <div className="notice accent">
           <Icon.Gauge className="notice-icon" />
           <div>
             <strong>Two things to know before you install</strong>
@@ -281,9 +282,9 @@ export default function App() {
             </summary>
             <div className="inner">
               <ol className="steps">
-                <li>Go to <a href="https://www.febbox.com" target="_blank" rel="noopener noreferrer">febbox.com</a> and log in (or create a free account).</li>
+                <li>Go to <a href="https://www.febcloud.com" target="_blank" rel="noopener noreferrer">febcloud.com</a> (or <code>febbox.com</code>) and log in (or create a free account).</li>
                 <li>Open your browser's developer tools — right-click the page → <strong>Inspect</strong> (or press F12).</li>
-                <li>Go to the <strong>Application</strong> tab (Chrome/Edge) or <strong>Storage</strong> tab (Firefox) → <strong>Cookies</strong> → <code>https://www.febbox.com</code>.</li>
+                <li>Go to the <strong>Application</strong> tab (Chrome/Edge) or <strong>Storage</strong> tab (Firefox) → <strong>Cookies</strong> → <code>https://www.febcloud.com</code>.</li>
                 <li>Find the cookie named <code>ui</code> and copy its <strong>Value</strong> — that long string is your token.</li>
                 <li>Paste it into the field above. Nothing else on that page is needed.</li>
               </ol>
@@ -299,9 +300,22 @@ export default function App() {
           <details className="advanced" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.target.open)}>
             <summary>
               <Icon.Chevron className="chev" />
-              Advanced: playback mode
+              Advanced: playback mode &amp; label
             </summary>
             <div className="inner">
+              <div className="field">
+                <label htmlFor="addonLabel">Addon label (optional)</label>
+                <input
+                  id="addonLabel"
+                  type="text"
+                  placeholder="e.g. Personal"
+                  maxLength={32}
+                  autoComplete="off"
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                />
+                <p className="hint">Shown in Stremio as "FebBox Addon (Label)" if set.</p>
+              </div>
               <div className="field">
                 <label htmlFor="playbackMode">Playback mode</label>
                 <select id="playbackMode" value={playbackMode} onChange={(e) => setPlaybackMode(e.target.value)}>
@@ -356,7 +370,7 @@ export default function App() {
 
       <footer>
         FebBox Addon is self-hosted &amp; open-source. See{' '}
-        <a href="https://github.com/fugegate/febbox-addon" target="_blank" rel="noopener noreferrer">
+        <a href="https://github.com/theworldiwouldcreate/febbox-addon" target="_blank" rel="noopener noreferrer">
           the repo
         </a>{' '}
         for docs.

@@ -30,8 +30,7 @@ function validateStartupEnvironment() {
     );
   }
   if (!process.env.TMDB_API_KEY) {
-    logger.warn('startup: TMDB_API_KEY not set — catalog discovery (IMDb/TMDB -> stream) will not work; ' +
-      'only direct share-key based lookups would function, and no route currently exposes that.');
+    logger.info('startup: TMDB_API_KEY not set — using built-in default TMDB key');
   }
   const port = Number(process.env.PORT);
   if (process.env.PORT && (!Number.isInteger(port) || port <= 0)) {
@@ -141,9 +140,16 @@ function createApp() {
     const playbackMode = PLAYBACK_MODE_VALUES.has(requestedMode) ? requestedMode : DEFAULT_PLAYBACK_MODE;
     const requestedDisplayMode = req.body && req.body.displayMode;
     const displayMode = DISPLAY_MODE_VALUES.has(requestedDisplayMode) ? requestedDisplayMode : DEFAULT_DISPLAY_MODE;
+    const rawLabel = req.body && typeof req.body.label === 'string' ? req.body.label.trim().slice(0, 32) : '';
     try {
-      const configToken = encodeConfigToken({ febboxToken: token, quality: req.body.quality || {}, playbackMode, displayMode });
-      res.json({ configToken, playbackMode, displayMode });
+      const configToken = encodeConfigToken({
+        febboxToken: token,
+        quality: req.body.quality || {},
+        playbackMode,
+        displayMode,
+        ...(rawLabel ? { label: rawLabel } : {}),
+      });
+      res.json({ configToken, playbackMode, displayMode, ...(rawLabel ? { label: rawLabel } : {}) });
     } catch (err) {
       const safe = redactError(err);
       res.status(500).json({ error: safe.message });

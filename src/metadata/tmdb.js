@@ -1,14 +1,28 @@
 'use strict';
 
+const https = require('https');
 const axios = require('axios');
 const { catalogCache } = require('../cache/ttlCache');
 const { timed } = require('../metrics/metrics');
 
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
+const DEFAULT_TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
+const httpsAgent = process.env.NODE_ENV === 'test' ? undefined : new https.Agent({ keepAlive: true, maxSockets: 16 });
 
 // TMDB metadata (title/year/id, alternative titles) changes rarely once a
 // title exists — a long TTL is safe and cuts real per-request latency/cost.
 const TMDB_METADATA_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+
+function getEffectiveTmdbApiKey() {
+  if (process.env.TMDB_API_KEY) return process.env.TMDB_API_KEY;
+  if (process.env.NODE_ENV === 'test') return '';
+  return DEFAULT_TMDB_API_KEY;
+}
+
+function yearOf(dateStr) {
+  const m = /^(\d{4})/.exec(dateStr || '');
+  return m ? Number(m[1]) : null;
+}
 
 /**
  * Convert an IMDb id (Stremio's native id format, `tt1234567[:season:episode]`)
@@ -25,17 +39,14 @@ async function convertImdbToTmdb(imdbId, expectedType, apiKey) {
     const resp = await timed('tmdb_find', () =>
       axios.get(url, {
         params: { api_key: apiKey, external_source: 'imdb_id' },
-        timeout: 10000,
+        timeout: 6000,
+        httpsAgent,
         validateStatus: () => true,
       })
     );
     if (resp.status !== 200 || !resp.data) return null;
     const data = resp.data;
     const wantTv = expectedType === 'series' || expectedType === 'tv';
-    const yearOf = (dateStr) => {
-      const m = /^(\d{4})/.exec(dateStr || '');
-      return m ? Number(m[1]) : null;
-    };
     let result = null;
     if (wantTv && data.tv_results && data.tv_results.length > 0) {
       const r = data.tv_results[0];
@@ -58,12 +69,46 @@ async function convertImdbToTmdb(imdbId, expectedType, apiKey) {
 }
 
 /**
+ * Fetch metadata directly by TMDB id (supports `tmdb:12345` Stremio IDs).
+ */
+async function getTmdbDetails(tmdbId, expectedType, apiKey) {
+  if (!tmdbId || !apiKey) return null;
+  const wantTv = expectedType === 'series' || expectedType === 'tv';
+  const kind = wantTv ? 'tv' : 'movie';
+  const cacheKey = `tmdb:detail:${tmdbId}:${kind}`;
+  const cached = catalogCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const url = `${TMDB_BASE_URL}/${kind}/${encodeURIComponent(tmdbId)}`;
+  try {
+    const resp = await timed('tmdb_detail', () =>
+      axios.get(url, {
+        params: { api_key: apiKey },
+        timeout: 6000,
+        httpsAgent,
+        validateStatus: () => true,
+      })
+    );
+    if (resp.status !== 200 || !resp.data) return null;
+    const r = resp.data;
+    const title = wantTv ? r.name || r.original_name : r.title || r.original_title;
+    if (!title) return null;
+    const result = {
+      tmdbId: String(r.id || tmdbId),
+      tmdbType: kind,
+      title,
+      year: yearOf(wantTv ? r.first_air_date : r.release_date),
+    };
+    catalogCache.set(cacheKey, result, TMDB_METADATA_TTL_MS);
+    return result;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * Fetch romanized/Latin-script alternative titles for a TMDB movie/tv
- * entry. ShowBox often indexes foreign-language titles by a romanized
- * form (e.g. "Gisaengchung") rather than the English release title
- * ("Parasite") — searching only the English title can structurally miss
- * these and let an unrelated same-named title win instead. Uses TMDB's
- * official, documented `alternative_titles` endpoint.
+ * entry. Uses TMDB's official, documented `alternative_titles` endpoint.
  * @returns {Promise<string[]>} deduped, ASCII-only alternative titles
  */
 async function getAlternativeTitles(tmdbId, tmdbType, apiKey) {
@@ -76,7 +121,7 @@ async function getAlternativeTitles(tmdbId, tmdbType, apiKey) {
   const url = `${TMDB_BASE_URL}/${kind}/${tmdbId}/alternative_titles`;
   try {
     const resp = await timed('tmdb_alt_titles', () =>
-      axios.get(url, { params: { api_key: apiKey }, timeout: 10000, validateStatus: () => true })
+      axios.get(url, { params: { api_key: apiKey }, timeout: 6000, httpsAgent, validateStatus: () => true })
     );
     if (resp.status !== 200 || !resp.data) return [];
     const raw = resp.data.titles || resp.data.results || [];
@@ -98,14 +143,34 @@ async function getAlternativeTitles(tmdbId, tmdbType, apiKey) {
   }
 }
 
-/** Parse a Stremio series id `tt1234567:1:2` into {imdbId, season, episode}. */
+/**
+ * Parse a Stremio media id into { imdbId, tmdbId, season, episode }.
+ * Supports `tt1234567`, `tt1234567:1:2`, `tmdb:12345`, `tmdb:12345:1:2`.
+ */
 function parseSeriesId(stremioId) {
-  const parts = String(stremioId || '').split(':');
+  const raw = String(stremioId || '').replace(/\.json$/, '');
+  const parts = raw.split(':');
+  if (parts[0] === 'tmdb' && parts[1]) {
+    return {
+      imdbId: null,
+      tmdbId: parts[1],
+      season: parts[2] ? Number(parts[2]) : null,
+      episode: parts[3] ? Number(parts[3]) : null,
+    };
+  }
   return {
-    imdbId: parts[0],
+    imdbId: parts[0] || '',
+    tmdbId: null,
     season: parts[1] ? Number(parts[1]) : null,
     episode: parts[2] ? Number(parts[2]) : null,
   };
 }
 
-module.exports = { convertImdbToTmdb, getAlternativeTitles, parseSeriesId };
+module.exports = {
+  convertImdbToTmdb,
+  getTmdbDetails,
+  getAlternativeTitles,
+  parseSeriesId,
+  getEffectiveTmdbApiKey,
+  DEFAULT_TMDB_API_KEY,
+};

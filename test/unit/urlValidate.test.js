@@ -6,9 +6,10 @@ const { validateDirectUrl, isAllowedHost, hasPreferredExtension } = require('../
 afterEach(() => nock.cleanAll());
 
 describe('urlValidate', () => {
-  test('isAllowedHost accepts febbox.com, its subdomains, and shegu.net subdomains', () => {
+  test('isAllowedHost accepts febbox.com, febcloud.com, their subdomains, and shegu.net subdomains', () => {
     expect(isAllowedHost('febbox.com')).toBe(true);
     expect(isAllowedHost('cdn.febbox.com')).toBe(true);
+    expect(isAllowedHost('cdn.febcloud.com')).toBe(true);
     expect(isAllowedHost('usa7-a3-01-1.shegu.net')).toBe(true);
     expect(isAllowedHost('evil.example.com')).toBe(false);
     expect(isAllowedHost('febbox.com.evil.example.com')).toBe(false);

@@ -4,21 +4,25 @@ const nock = require('nock');
 const client = require('../../src/providers/febbox/client');
 const { FebBoxError } = require('../../src/providers/febbox/types');
 
-const FEBBOX = 'https://www.febbox.com';
+const FEBBOX = 'https://www.febcloud.com';
 
 afterEach(() => {
   nock.cleanAll();
 });
 
 describe('febbox client', () => {
-  test('listShareFiles parses file_share_list response', async () => {
+  test('listShareFiles parses file_share_list response including file_size', async () => {
     nock(FEBBOX)
       .get('/file/file_share_list')
       .query(true)
-      .reply(200, { data: { file_list: [{ fid: 1, file_name: 'a.mkv', is_dir: false, size: '1 GB' }] } });
+      .reply(200, {
+        data: { file_list: [{ fid: 1, file_name: 'a.mkv', is_dir: false, file_size: '1.5 GB', file_size_bytes: 1610612736 }] },
+      });
 
     const files = await client.listShareFiles({ token: 'sometoken12345', shareKey: 'abcd1234' });
-    expect(files).toEqual([{ fid: '1', name: 'a.mkv', isDir: false, size: '1 GB', raw: undefined }]);
+    expect(files).toEqual([
+      { fid: '1', name: 'a.mkv', isDir: false, size: '1.5 GB', sizeBytes: 1610612736, raw: undefined },
+    ]);
   });
 
   test('getVideoQualityLinks returns raw html field', async () => {
@@ -29,6 +33,16 @@ describe('febbox client', () => {
 
     const html = await client.getVideoQualityLinks({ token: 'sometoken12345', shareKey: 'abcd', fid: '1' });
     expect(html).toContain('file_quality');
+  });
+
+  test('getShareKeyFromMid resolves share key from /mbp/to_share_page', async () => {
+    nock(FEBBOX)
+      .get('/mbp/to_share_page')
+      .query({ box_type: '1', mid: '4059', json: '1' })
+      .reply(200, { code: 1, msg: 'success', data: { share_link: 'https://www.febbox.com/share/Bp1Hw1MK' } });
+
+    const key = await client.getShareKeyFromMid({ showboxId: '4059', boxType: 1 });
+    expect(key).toBe('Bp1Hw1MK');
   });
 
   test('getQuota parses flow data', async () => {
@@ -66,7 +80,7 @@ describe('febbox client', () => {
     await expect(client.getQuota({ token: 'bad tok\nen' })).rejects.toBeInstanceOf(FebBoxError);
   });
 
-  test('all outbound requests target the fixed FebBox origin only', () => {
-    expect(client.FEBBOX_ORIGIN).toBe('https://www.febbox.com');
+  test('all outbound requests target the fixed FebCloud origin only', () => {
+    expect(client.FEBBOX_ORIGIN).toBe('https://www.febcloud.com');
   });
 });
