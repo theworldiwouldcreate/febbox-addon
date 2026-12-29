@@ -9,13 +9,11 @@ const { incrementCounter, METRIC } = require('../../metrics/metrics');
 
 // SSRF hardening: this client only ever talks to a fixed, hardcoded allowlist
 // of first-party FebBox/FebCloud hosts. No user input ever selects the outbound host.
-// Note: www.febbox.com now 301-redirects all requests to www.febcloud.com;
-// targeting www.febcloud.com directly avoids an extra redirect round-trip per call.
 const FEBBOX_ORIGIN = 'https://www.febcloud.com';
 const ALLOWED_HOSTS = new Set(['www.febcloud.com', 'www.febbox.com']);
 
 const httpsAgent = process.env.NODE_ENV === 'test' ? undefined : new https.Agent({ keepAlive: true, maxSockets: 32 });
-const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_TIMEOUT_MS = 6500;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -29,9 +27,13 @@ function assertAllowedUrl(url) {
 
 /**
  * Perform a GET or POST against a fixed FebCloud/FebBox path with retry-on-transient-error only.
- * Never retries on 401/403/429 (would look like credential stuffing / hammer quota).
+ * Never retries on 401/403/429 or login redirects.
  */
-async function febboxRequest(method, path, { origin = FEBBOX_ORIGIN, token, shareKey, params, data, headers, timeout } = {}) {
+async function febboxRequest(
+  method,
+  path,
+  { origin = FEBBOX_ORIGIN, token, shareKey, params, data, headers, timeout, maxRedirects = 3 } = {}
+) {
   const url = `${origin}${path}`;
   assertAllowedUrl(url);
   if (token && !isPlausibleToken(token)) {
@@ -48,7 +50,7 @@ async function febboxRequest(method, path, { origin = FEBBOX_ORIGIN, token, shar
     ...headers,
   };
 
-  const maxAttempts = 2; // 1 initial + 1 fast retry on transient socket errors
+  const maxAttempts = 2;
   let lastErr;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -61,17 +63,20 @@ async function febboxRequest(method, path, { origin = FEBBOX_ORIGIN, token, shar
         timeout: timeout || DEFAULT_TIMEOUT_MS,
         httpsAgent,
         validateStatus: () => true,
-        maxRedirects: 3,
+        maxRedirects,
       });
       return classifyResponse(resp);
     } catch (err) {
       lastErr = err;
-      const transient = err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' ||
-        err.code === 'ECONNRESET' || err.code === 'ENOTFOUND';
+      const transient =
+        err.code === 'ECONNABORTED' ||
+        err.code === 'ETIMEDOUT' ||
+        err.code === 'ECONNRESET' ||
+        err.code === 'ENOTFOUND';
       if (!transient || attempt === maxAttempts) {
         throw toFebBoxError(err);
       }
-      await new Promise((r) => setTimeout(r, 200 * attempt));
+      await new Promise((r) => setTimeout(r, 150 * attempt));
     }
   }
   throw toFebBoxError(lastErr);
@@ -81,7 +86,22 @@ async function febboxGet(path, opts) {
   return febboxRequest('GET', path, opts);
 }
 
+function isLoginRejectionPayload(body) {
+  if (!body || typeof body !== 'object') return false;
+  if (body.login_required === 1 || body.login_required === true) return true;
+  if (body.code === -1 && typeof body.msg === 'string' && /login/i.test(body.msg)) return true;
+  if (typeof body.redirect === 'string' && /\/login/i.test(body.redirect)) return true;
+  return false;
+}
+
 function classifyResponse(resp) {
+  if (resp.status >= 300 && resp.status < 400) {
+    const loc = String((resp.headers && resp.headers.location) || '');
+    if (/\/login/i.test(loc)) {
+      throw new FebBoxError('FebBox rejected the token (login redirect)', 'AUTH_INVALID');
+    }
+    throw new FebBoxError(`Unexpected FebBox redirect (${resp.status})`, 'UPSTREAM_ERROR');
+  }
   if (resp.status === 401 || resp.status === 403) {
     throw new FebBoxError('FebBox rejected the token (unauthorized)', 'AUTH_INVALID');
   }
@@ -97,6 +117,9 @@ function classifyResponse(resp) {
   }
   if (resp.status !== 200) {
     throw new FebBoxError(`Unexpected FebBox status ${resp.status}`, 'UPSTREAM_ERROR');
+  }
+  if (isLoginRejectionPayload(resp.data)) {
+    throw new FebBoxError('FebBox rejected the token (login required)', 'AUTH_INVALID');
   }
   return resp.data;
 }
@@ -132,33 +155,43 @@ async function listShareFiles({ token, shareKey, parentId = 0 }) {
   }));
 }
 
-/** GET /console/video_quality_list — resolve a file to direct quality links. */
+/** GET /console/video_quality_list — resolve a file to quality links. */
 async function getVideoQualityLinks({ token, shareKey, fid }) {
   if (!fid) throw new FebBoxError('fid is required', 'NOT_FOUND');
   const data = await febboxGet('/console/video_quality_list', {
     token,
     shareKey,
     params: { fid, ...(shareKey ? { share_key: shareKey } : {}) },
+    maxRedirects: 0,
   });
   if (typeof data === 'string') return data;
-  return data && typeof data.html === 'string' ? data.html : '';
+  if (data && typeof data.html === 'string') return data.html;
+  return data ? JSON.stringify(data) : '';
 }
 
 /**
- * Fallback quality resolver via /file/player when /console/video_quality_list
- * returns empty HTML. Returns raw text/HTML or JSON stringified for parsing.
+ * POST /file/player — primary/fallback player stream extractor.
+ * Supports optional v4 query mode when initial POST yields empty output.
  */
-async function getPlayerQualityLinks({ token, shareKey, fid }) {
+async function getPlayerQualityLinks({ token, shareKey, fid, v4 = false } = {}) {
   if (!fid || !shareKey) return '';
   try {
-    const body = new URLSearchParams({ fid: String(fid), share_key: String(shareKey) }).toString();
-    const data = await febboxRequest('POST', '/file/player', {
-      token,
-      shareKey,
-      data: body,
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      timeout: 6000,
-    });
+    const data = v4
+      ? await febboxRequest('GET', '/file/player', {
+          token,
+          shareKey,
+          params: { fid: String(fid), share_key: String(shareKey), action: 'febbox_video_quality_list_v4' },
+          timeout: 6000,
+          maxRedirects: 0,
+        })
+      : await febboxRequest('POST', '/file/player', {
+          token,
+          shareKey,
+          data: new URLSearchParams({ fid: String(fid), share_key: String(shareKey) }).toString(),
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          timeout: 6000,
+          maxRedirects: 0,
+        });
     if (typeof data === 'string') return data;
     if (data && typeof data.html === 'string') return data.html;
     return data ? JSON.stringify(data) : '';
@@ -168,8 +201,36 @@ async function getPlayerQualityLinks({ token, shareKey, fid }) {
   }
 }
 
+/**
+ * POST /file/file_download — extract direct ORG download_url / file_url.
+ */
+async function getFileDownloadLink({ token, shareKey, fid } = {}) {
+  if (!fid || !shareKey) return null;
+  try {
+    const data = await febboxRequest('POST', '/file/file_download', {
+      token,
+      shareKey,
+      data: new URLSearchParams({ fid: String(fid), share_key: String(shareKey) }).toString(),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      timeout: 6000,
+      maxRedirects: 0,
+    });
+    const first = Array.isArray(data?.data) ? data.data[0] : data?.data;
+    const url = first?.download_url || first?.url || first?.file_url || '';
+    if (!url || typeof url !== 'string') return null;
+    return {
+      url,
+      size: first?.file_size || first?.size || null,
+      sizeBytes: Number(first?.file_size_bytes) || undefined,
+    };
+  } catch (err) {
+    if (err instanceof FebBoxError && err.code === 'AUTH_INVALID') throw err;
+    return null;
+  }
+}
+
 /** GET /mbp/to_share_page — map a ShowBox media id + box_type (1=movie, 2=tv) to a FebBox share key. */
-async function getShareKeyFromMid({ showboxId, boxType = 1, timeout = 6000 } = {}) {
+async function getShareKeyFromMid({ showboxId, boxType = 1, timeout = 5000 } = {}) {
   if (!showboxId) return null;
   try {
     const data = await febboxGet('/mbp/to_share_page', {
@@ -186,13 +247,14 @@ async function getShareKeyFromMid({ showboxId, boxType = 1, timeout = 6000 } = {
 }
 
 /** GET /search/index — authenticated first-party FebCloud search fallback. */
-async function searchFebCloud({ token, keyword, timeout = 6000 } = {}) {
+async function searchFebCloud({ token, keyword, timeout = 5000 } = {}) {
   if (!token || !keyword) return [];
   try {
     const data = await febboxGet('/search/index', {
       token,
       params: { keyword, json: 1 },
       timeout,
+      maxRedirects: 0,
     });
     const list = (data && data.data && data.data.list) || (data && data.data) || [];
     return Array.isArray(list) ? list : [];
@@ -201,19 +263,19 @@ async function searchFebCloud({ token, keyword, timeout = 6000 } = {}) {
   }
 }
 
-/** GET /console/user_cards — account quota lookup. */
+/** GET /console/user_cards — account quota & cookie validity lookup with manual redirect detection. */
 async function getQuota({ token }) {
-  const data = await febboxGet('/console/user_cards', { token });
+  const data = await febboxGet('/console/user_cards', { token, maxRedirects: 0 });
   const flow = data && data.data && data.data.flow;
   if (!flow) {
     throw new FebBoxError('Unexpected quota response shape', 'UPSTREAM_ERROR');
   }
-  const limitMB = Number(flow.traffic_limit_mb) || 0;
-  const usageMB = Number(flow.traffic_usage_mb) || 0;
+  const limitMB = Number(flow.traffic_limit_mb ?? flow.flow_total_mb) || 0;
+  const usageMB = Number(flow.traffic_usage_mb ?? flow.flow_used_mb) || 0;
   return {
     limitMB,
     usageMB,
-    remainingMB: limitMB - usageMB,
+    remainingMB: Math.max(0, limitMB - usageMB),
     isVip: Boolean(flow.is_vip),
   };
 }
@@ -222,8 +284,10 @@ module.exports = {
   listShareFiles,
   getVideoQualityLinks,
   getPlayerQualityLinks,
+  getFileDownloadLink,
   getShareKeyFromMid,
   searchFebCloud,
   getQuota,
   FEBBOX_ORIGIN,
+  USER_AGENT,
 };

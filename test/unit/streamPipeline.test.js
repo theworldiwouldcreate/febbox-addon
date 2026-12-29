@@ -279,4 +279,60 @@ describe('displayMode formatting (real TMDB title "Inception", 2010, via mocked 
     const resp = await request(app).get(`/${token}/stream/movie/tt1375666.json`);
     expect(resp.body.streams[0].name).toBe('Inception (2010)');
   });
+
+  test('supports explicit sb: ShowBox IDs directly without TMDB/ShowBox search', async () => {
+    nock('https://www.febcloud.com')
+      .get('/mbp/to_share_page')
+      .query({ box_type: '1', mid: '4059', json: '1' })
+      .reply(200, { code: 1, data: { share_link: 'https://www.febbox.com/share/Bp1Hw1MK' } });
+    mockOrgOnlyFile();
+
+    const token = encodeConfigToken({ febboxToken: 'sometoken12345', displayMode: 'minimal' }, SECRET);
+    const resp = await request(app).get(`/${token}/stream/movie/sb:4059.json`);
+    expect(resp.status).toBe(200);
+    expect(resp.body.streams).toHaveLength(1);
+    expect(resp.body.streams[0].name).toBe('4K');
+  });
+
+  test('numbers multi-ORG streams (#1, #2) in both mode while single-source has no number', async () => {
+    mockDiscoveryChain();
+    nock('https://www.febcloud.com')
+      .get('/file/file_share_list')
+      .query(true)
+      .reply(200, {
+        data: {
+          file_list: [
+            { fid: 1, file_name: 'Inception.2010.2160p.mkv', is_dir: false, file_size: '10 GB', file_size_bytes: 10000000000 },
+            { fid: 2, file_name: 'Inception.2010.1080p.mkv', is_dir: false, file_size: '4 GB', file_size_bytes: 4000000000 },
+          ],
+        },
+      });
+    nock('https://www.febcloud.com')
+      .get('/console/video_quality_list')
+      .query((q) => q.fid === '1')
+      .reply(200, {
+        html:
+          '<div class="file_quality" data-url="https://usa7-a1.shegu.net/org1.mp4" data-quality="ORG"><p class="size">10 GB</p></div>' +
+          '<div class="file_quality" data-url="https://hls.shegu.net/f1_1080.m3u8" data-quality="1080p"></div>',
+      });
+    nock('https://www.febcloud.com')
+      .get('/console/video_quality_list')
+      .query((q) => q.fid === '2')
+      .reply(200, {
+        html:
+          '<div class="file_quality" data-url="https://usa7-a1.shegu.net/org2.mp4" data-quality="ORG"><p class="size">4 GB</p></div>' +
+          '<div class="file_quality" data-url="https://hls.shegu.net/f2_1080.m3u8" data-quality="1080p"></div>',
+      });
+    nock('https://usa7-a1.shegu.net').head('/org1.mp4').reply(200, '', { 'content-type': 'video/mp4' });
+    nock('https://usa7-a1.shegu.net').head('/org2.mp4').reply(200, '', { 'content-type': 'video/mp4' });
+
+    const token = encodeConfigToken({ febboxToken: 'sometoken12345', playbackMode: 'both' }, SECRET);
+    const resp = await request(app).get(`/${token}/stream/movie/tt1375666.json`);
+    expect(resp.status).toBe(200);
+    expect(resp.body.streams).toHaveLength(4);
+    expect(resp.body.streams[0].title).toContain('#1 4K');
+    expect(resp.body.streams[1].title).toContain('#2 1080p');
+    expect(resp.body.streams[2].title).toContain('#1 1080p · HLS');
+    expect(resp.body.streams[3].title).toContain('#2 1080p · HLS');
+  });
 });

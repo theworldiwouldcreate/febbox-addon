@@ -63,5 +63,24 @@ describe('parser', () => {
     expect(matchesEpisode('Show.S01E02.1080p.mkv', 1, 2)).toBe(true);
     expect(matchesEpisode('Show.S01E03.1080p.mkv', 1, 2)).toBe(false);
     expect(matchesEpisode('Show.1x02.mkv', 1, 2)).toBe(true);
+    expect(matchesEpisode('Episode 02.mkv', 1, 2, { inSeasonFolder: true })).toBe(true);
+  });
+
+  test('parseQualityFromLabel never mislabels .m3u8?quality= or bare .m3u8 as ORG', () => {
+    expect(parseQualityFromLabel('', { isHls: true, url: 'https://hls.shegu.net/master.m3u8?quality=1080p' })).toBe('1080p');
+    expect(parseQualityFromLabel('', { isHls: true, url: 'https://hls.shegu.net/master.m3u8' })).toBe('Unknown');
+    expect(parseQualityFromLabel('', { isHls: false, url: 'https://cdn.febcloud.com/org.mp4' })).toBe('ORG');
+  });
+
+  test('parseQualityListHtml parses JSON sources/quality_list and drops Unknown master HLS row when explicit qualities exist', () => {
+    const jsonRaw = JSON.stringify({
+      sources: [
+        { url: 'https://hls.shegu.net/master.m3u8', quality: '' },
+        { url: 'https://hls.shegu.net/1080p.m3u8?q=1080p', quality: '1080p' },
+        { url: 'https://cdn.febcloud.com/org.mp4', quality: 'ORG', size: '3.2 GB' },
+      ],
+    });
+    const links = parseQualityListHtml(jsonRaw);
+    expect(links.map((l) => l.quality)).toEqual(['1080p', 'ORG']);
   });
 });

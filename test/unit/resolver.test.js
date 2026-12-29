@@ -2,10 +2,14 @@
 
 const nock = require('nock');
 const resolver = require('../../src/providers/febbox/resolver');
+const { catalogCache } = require('../../src/cache/ttlCache');
 
 const FEBBOX = 'https://www.febcloud.com';
 
-afterEach(() => nock.cleanAll());
+afterEach(() => {
+  nock.cleanAll();
+  catalogCache.clear();
+});
 
 /** Mock a successful HEAD validation for a direct-link URL (see urlValidate.js). */
 function mockValidHead(url) {
@@ -301,6 +305,70 @@ describe('resolver', () => {
     expect(resolver.extractShareKey('https://www.febcloud.com/share/cbaV67Kp')).toBe('cbaV67Kp');
     expect(resolver.extractShareKey('cbaV67Kp')).toBe('cbaV67Kp');
     expect(resolver.extractShareKey('not a url or key!!')).toBeNull();
+  });
+
+  test('deduplicateAndNumberStreams preserves per-ORG HLS links and numbers multi-ORG sources', () => {
+    const out = resolver.deduplicateAndNumberStreams([
+      { fid: '10', url: 'https://cdn.febcloud.com/a.mp4', quality: 'ORG', isHls: false, filename: 'A.mkv' },
+      { fid: '10', url: 'https://hls.shegu.net/a1080.m3u8', quality: '1080p', isHls: true, filename: 'A.mkv' },
+      { fid: '20', url: 'https://cdn.febcloud.com/b.mp4', quality: 'ORG', isHls: false, filename: 'B.mkv' },
+      { fid: '20', url: 'https://hls.shegu.net/b1080.m3u8', quality: '1080p', isHls: true, filename: 'B.mkv' },
+    ]);
+    expect(out).toHaveLength(4);
+    expect(out.filter((s) => s.sourceIndex === 1 && s.sourceCount === 2)).toHaveLength(2);
+    expect(out.filter((s) => s.sourceIndex === 2 && s.sourceCount === 2)).toHaveLength(2);
+  });
+
+  test('resolveEpisode caches seasonfid to skip root listing on repeat lookups', async () => {
+    nock(FEBBOX)
+      .get('/file/file_share_list')
+      .query((q) => q.parent_id === '0')
+      .once()
+      .reply(200, { data: { file_list: [{ fid: 101, file_name: 'Season 1', is_dir: true }] } });
+    nock(FEBBOX)
+      .get('/file/file_share_list')
+      .query((q) => q.parent_id === '101')
+      .twice()
+      .reply(200, {
+        data: {
+          file_list: [
+            { fid: 5, file_name: 'Show.S01E01.mkv', is_dir: false },
+            { fid: 6, file_name: 'Show.S01E02.mkv', is_dir: false },
+          ],
+        },
+      });
+    nock(FEBBOX)
+      .get('/console/video_quality_list')
+      .query((q) => q.fid === '5')
+      .reply(200, { html: '<div class="file_quality" data-url="https://cdn.febcloud.com/e1.mp4" data-quality="ORG"></div>' });
+    nock(FEBBOX)
+      .get('/console/video_quality_list')
+      .query((q) => q.fid === '6')
+      .reply(200, { html: '<div class="file_quality" data-url="https://cdn.febcloud.com/e2.mp4" data-quality="ORG"></div>' });
+    mockValidHead('https://cdn.febcloud.com/e1.mp4');
+    mockValidHead('https://cdn.febcloud.com/e2.mp4');
+
+    const first = await resolver.resolveEpisode({ token: 'sometoken12345', shareKey: 'seasoncache1', season: 1, episode: 1 });
+    expect(first).toHaveLength(1);
+    const second = await resolver.resolveEpisode({ token: 'sometoken12345', shareKey: 'seasoncache1', season: 1, episode: 2 });
+    expect(second).toHaveLength(1);
+  });
+
+  test('populateHlsSizes estimates HLS bytes from segment Content-Range probe', async () => {
+    nock('https://hls.shegu.net')
+      .get('/ep/index.m3u8')
+      .reply(200, '#EXTM3U\n#EXTINF:10.0,\nseg0.ts\n#EXTINF:10.0,\nseg1.ts\n#EXTINF:10.0,\nseg2.ts\n');
+    nock('https://hls.shegu.net')
+      .get('/ep/seg0.ts')
+      .reply(206, 'x', { 'content-range': 'bytes 0-0/1048576' });
+    nock('https://hls.shegu.net')
+      .get('/ep/seg1.ts')
+      .reply(206, 'x', { 'content-range': 'bytes 0-0/1048576' });
+
+    const streams = [{ url: 'https://hls.shegu.net/ep/index.m3u8', quality: '1080p', isHls: true }];
+    await resolver.populateHlsSizes(streams, { forceProbe: true });
+    expect(streams[0].videoSizeBytes).toBe(3145728);
+    expect(streams[0].size).toBe('3.0 MB');
   });
 
   test('isLikelyVideo filters by extension and skips samples', () => {

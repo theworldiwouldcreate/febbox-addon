@@ -22,7 +22,7 @@ function buildManifest(isConfigured = false, baseUrl = '', options = {}) {
     logo: baseUrl ? `${baseUrl}/assets/icon.png` : undefined,
     resources: ['stream'],
     types: ['movie', 'series'],
-    idPrefixes: ['tt', 'tmdb'],
+    idPrefixes: ['tt', 'tmdb', 'sb'],
     catalogs: [],
     behaviorHints: {
       configurable: true,

@@ -1,17 +1,9 @@
 'use strict';
 
 /**
- * Validates a resolved FebBox direct-link URL before it's ever handed to
- * Stremio, so a broken/wrong link never reaches a user as a "working"
- * stream option. Checks, in order:
- *  1. protocol is https
- *  2. path extension is one of the browser/Stremio-safe direct container
- *     types (mp4, m4v, webm, mkv) — HLS (.m3u8) is never valid here, this
- *     module is only used for the 'direct' playback path
- *  3. a HEAD (falling back to a minimal ranged GET, since some CDNs don't
- *     support HEAD) actually succeeds with a video-shaped Content-Type
- *  4. the *final* URL after redirects still resolves to an approved
- *     FebBox/FebCloud/CDN host — never trust a redirect to an arbitrary host
+ * Validates a resolved FebBox direct-link URL before it is handed to Stremio.
+ * Sends FebCloud Referer + browser User-Agent headers on HEAD / ranged GET
+ * probes so CDN hosts do not reject server probes due to missing headers.
  */
 
 const https = require('https');
@@ -21,6 +13,8 @@ const httpsAgent = process.env.NODE_ENV === 'test' ? undefined : new https.Agent
 
 const ALLOWED_HOST_SUFFIXES = ['febbox.com', 'febcloud.com', 'shegu.net'];
 const PREFERRED_EXTENSIONS = /\.(mp4|m4v|webm|mkv)(\?|$)/i;
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 function isAllowedHost(hostname) {
   if (!hostname) return false;
@@ -43,7 +37,6 @@ function looksLikeVideoContentType(contentType) {
   return ct.startsWith('video/') || ct === 'application/octet-stream';
 }
 
-/** Extract the final URL's hostname after redirects, from an axios response. */
 function finalHostOf(resp, fallbackUrl) {
   const responseUrl = resp && resp.request && resp.request.res && resp.request.res.responseUrl;
   try {
@@ -53,10 +46,7 @@ function finalHostOf(resp, fallbackUrl) {
   }
 }
 
-/**
- * @returns {Promise<{valid:boolean, reason?:string, contentType?:string}>}
- */
-async function validateDirectUrl(url, { timeout = 3500 } = {}) {
+async function validateDirectUrl(url, { timeout = 3000 } = {}) {
   let parsed;
   try {
     parsed = new URL(url);
@@ -73,13 +63,16 @@ async function validateDirectUrl(url, { timeout = 3500 } = {}) {
     return { valid: false, reason: 'host_not_allowed' };
   }
 
-  const axiosOpts = { timeout, maxRedirects: 5, httpsAgent, validateStatus: () => true };
+  const probeHeaders = {
+    'User-Agent': USER_AGENT,
+    Referer: 'https://www.febcloud.com/',
+  };
+  const axiosOpts = { timeout, maxRedirects: 5, httpsAgent, headers: probeHeaders, validateStatus: () => true };
 
   try {
     let resp = await axios.head(url, axiosOpts);
     if (resp.status === 405 || resp.status === 501 || resp.status >= 400) {
-      // HEAD unsupported/blocked by this CDN — fall back to a minimal ranged GET.
-      resp = await axios.get(url, { ...axiosOpts, headers: { Range: 'bytes=0-1023' } });
+      resp = await axios.get(url, { ...axiosOpts, headers: { ...probeHeaders, Range: 'bytes=0-1023' } });
     }
     if (!(resp.status >= 200 && resp.status < 400)) {
       return { valid: false, reason: `bad_status_${resp.status}` };

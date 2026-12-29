@@ -5,11 +5,11 @@
  *
  * Resilient, fast multi-strategy discovery:
  *  1. Cached share key by TMDB id (2h TTL) + single-flight deduplication
- *  2. Configurable ID-mapping proxy -> FebCloud `/mbp/to_share_page` (no user token sent)
+ *  2. Parallel ID-mapping proxy lookup (2200ms tight timeout, no user token sent)
+ *     -> FebCloud `/mbp/to_share_page`
  *  3. Public `www.showbox.media` HTML search -> detail page -> `share_link`
- *     with a 5-minute Cloudflare challenge circuit breaker so CF-blocked IPs
- *     skip straight through in 0ms instead of hanging
- *  4. Lazy TMDB alternative/romanized titles fallback (only fetched if primary misses)
+ *     with a 5-minute Cloudflare challenge circuit breaker
+ *  4. Lazy TMDB alternative/romanized titles fallback
  *  5. First-party authenticated FebCloud search (`/search/index`) fallback
  */
 
@@ -35,10 +35,11 @@ const DEFAULT_PROXY_BASES = [
   'https://id-mapping-api-showbox-proxy.hf.space/api/media',
 ];
 
-const SEARCH_TTL_MS = 6 * 60 * 60 * 1000; // 6h
-const CONTENT_ID_TTL_MS = 12 * 60 * 60 * 1000; // 12h
-const SHARE_LINK_TTL_MS = 2 * 60 * 60 * 1000; // 2h
-const CF_COOLDOWN_MS = 5 * 60 * 1000; // 5m circuit breaker on Cloudflare/proxy blocks
+const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
+const CONTENT_ID_TTL_MS = 12 * 60 * 60 * 1000;
+const SHARE_LINK_TTL_MS = 2 * 60 * 60 * 1000;
+const CF_COOLDOWN_MS = 5 * 60 * 1000;
+const ID_PROXY_TIMEOUT_MS = 2200;
 
 const inFlight = new Map();
 const hostBlockedUntil = new Map();
@@ -97,7 +98,6 @@ function assertAllowedUrl(url) {
   return u;
 }
 
-// ShowBox `type` param on /index/share_link: 1 = movie, 2 = tv show.
 const BOX_TYPE = { movie: 1, tv: 2 };
 
 function normalizeTitle(t) {
@@ -107,12 +107,7 @@ function normalizeTitle(t) {
     .trim();
 }
 
-/**
- * Free-text search against ShowBox's public HTML search page.
- * Guarded by a 5-minute Cloudflare challenge circuit breaker.
- * @returns {Promise<Array<{title:string, year:?number, tmdbType:'movie'|'tv', path:string}>>}
- */
-async function search(title, { timeout = 5000 } = {}) {
+async function search(title, { timeout = 4500 } = {}) {
   if (!title || typeof title !== 'string') return [];
   const cacheKey = `sbsearch:${normalizeTitle(title)}`;
   const cached = catalogCache.get(cacheKey);
@@ -188,7 +183,7 @@ function pickBestMatch(results, { title, year, tmdbType }) {
 
 function pickRankedMatches(results, { title, year, tmdbType }) {
   if (!Array.isArray(results) || results.length === 0) return [];
-  const wantType = tmdbType === 'tv' ? 'tv' : 'movie';
+  const wantType = tmdbType === 'tv' || tmdbType === 'series' ? 'tv' : 'movie';
   const scored = [];
   for (const r of results) {
     if (!r || r.tmdbType !== wantType) continue;
@@ -199,7 +194,7 @@ function pickRankedMatches(results, { title, year, tmdbType }) {
   return scored;
 }
 
-async function getShowboxIdAndType(path, { timeout = 5000 } = {}) {
+async function getShowboxIdAndType(path, { timeout = 4500 } = {}) {
   const cacheKey = `sbid:${path}`;
   const cached = catalogCache.get(cacheKey);
   if (cached !== undefined) return cached;
@@ -232,7 +227,7 @@ async function getShowboxIdAndType(path, { timeout = 5000 } = {}) {
   return result;
 }
 
-async function getFebBoxShareKey(showboxId, boxType, { timeout = 5000, skipCache = false } = {}) {
+async function getFebBoxShareKey(showboxId, boxType, { timeout = 4500, skipCache = false } = {}) {
   const cacheKey = `sblink:${showboxId}:${boxType}`;
   if (!skipCache) {
     const cached = catalogCache.get(cacheKey);
@@ -269,7 +264,7 @@ async function getFebBoxShareKey(showboxId, boxType, { timeout = 5000, skipCache
   return key;
 }
 
-async function isShareAlive(shareKey, { timeout = 4000 } = {}) {
+async function isShareAlive(shareKey, { timeout = 3500 } = {}) {
   if (!shareKey) return false;
   const url = `${FEBBOX_ORIGIN}/share/${encodeURIComponent(shareKey)}`;
   try {
@@ -284,69 +279,73 @@ async function isShareAlive(shareKey, { timeout = 4000 } = {}) {
 
 function getProxyBases(proxyUrlOverride) {
   if (proxyUrlOverride) return [String(proxyUrlOverride).replace(/\/+$/, '')];
-  if (process.env.SHOWBOX_PROXY_URL) return [String(process.env.SHOWBOX_PROXY_URL).replace(/\/+$/, '')];
+  const configured = process.env.ID_PROXY_URL || process.env.SHOWBOX_PROXY_URL;
+  if (configured) return [String(configured).replace(/\/+$/, '')];
   if (process.env.NODE_ENV === 'test') return [];
   return DEFAULT_PROXY_BASES;
 }
 
 /**
- * Look up a ShowBox media id (`mid`) from a configured ID-mapping proxy
- * without sending any user FebBox token. Uses per-host circuit breakers
- * so unreachable proxies fail in 0ms on subsequent requests.
+ * Race configured ID-mapping proxy hosts concurrently with a tight 2200ms timeout.
+ * Never sends any user FebBox token.
  */
-async function resolveMidViaProxy(tmdbInfo, { timeout = 3000, proxyBase } = {}) {
+async function resolveMidViaProxy(tmdbInfo, { timeout = ID_PROXY_TIMEOUT_MS, proxyBase, season = null, episode = null } = {}) {
   if (!tmdbInfo || !tmdbInfo.tmdbId) return null;
   const bases = getProxyBases(proxyBase);
   if (bases.length === 0) return null;
 
-  const mediaType = tmdbInfo.tmdbType === 'tv' ? 'tv' : 'movie';
-  const suffix =
-    mediaType === 'tv'
-      ? `/tv/${encodeURIComponent(tmdbInfo.tmdbId)}/1/1`
-      : `/movie/${encodeURIComponent(tmdbInfo.tmdbId)}`;
+  const isTv = tmdbInfo.tmdbType === 'tv' || tmdbInfo.tmdbType === 'series';
+  const suffix = isTv
+    ? `/tv/${encodeURIComponent(tmdbInfo.tmdbId)}/${season || 1}/${episode || 1}`
+    : `/movie/${encodeURIComponent(tmdbInfo.tmdbId)}`;
 
-  for (const base of bases) {
-    let host;
+  const activeBases = bases.filter((base) => {
     try {
-      host = new URL(base).host;
+      const host = new URL(base).host;
+      return !isHostCoolingDown(host);
     } catch (e) {
-      continue;
+      return false;
     }
-    if (isHostCoolingDown(host)) continue;
+  });
+  if (activeBases.length === 0) return null;
 
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const resp = await timed('id_proxy_lookup', () =>
-        axios.get(`${base}${suffix}`, {
-          timeout,
-          httpsAgent,
-          validateStatus: () => true,
-          headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-        })
-      );
-      if (resp.status === 200 && resp.data) {
-        const mid = resp.data.mid || resp.data.id || resp.data.data?.mid || resp.data.data?.id;
-        if (mid) return String(mid);
-      } else if (resp.status >= 500 || resp.status === 403 || resp.status === 429) {
+  const settled = await Promise.allSettled(
+    activeBases.map(async (base) => {
+      const host = new URL(base).host;
+      try {
+        const resp = await timed('id_proxy_lookup', () =>
+          axios.get(`${base}${suffix}`, {
+            timeout,
+            httpsAgent,
+            validateStatus: () => true,
+            headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+          })
+        );
+        if (resp.status === 200 && resp.data) {
+          const mid = resp.data.mid || resp.data.id || resp.data.data?.mid || resp.data.data?.id;
+          if (mid) return String(mid);
+        } else if (resp.status >= 500 || resp.status === 403 || resp.status === 429) {
+          markHostCooldown(host);
+        }
+      } catch (e) {
         markHostCooldown(host);
       }
-    } catch (e) {
-      markHostCooldown(host);
-    }
+      return null;
+    })
+  );
+
+  for (const r of settled) {
+    if (r.status === 'fulfilled' && r.value) return r.value;
   }
   return null;
 }
 
-/**
- * Search FebCloud directly using the user's own session cookie when public
- * ShowBox search and ID proxies are unavailable.
- */
 async function resolveShareKeyViaFebCloudSearch(tmdbInfo, token) {
   if (!token || !tmdbInfo || !tmdbInfo.title) return null;
   const list = await client.searchFebCloud({ token, keyword: tmdbInfo.title });
   if (!Array.isArray(list) || list.length === 0) return null;
 
-  const boxType = tmdbInfo.tmdbType === 'tv' ? BOX_TYPE.tv : BOX_TYPE.movie;
+  const boxType = tmdbInfo.tmdbType === 'tv' || tmdbInfo.tmdbType === 'series' ? BOX_TYPE.tv : BOX_TYPE.movie;
   const scored = [];
   for (const item of list) {
     if (!item) continue;
@@ -360,10 +359,13 @@ async function resolveShareKeyViaFebCloudSearch(tmdbInfo, token) {
     }
   }
   scored.sort((a, b) => b.score - a.score);
-  for (const candidate of scored.slice(0, 3)) {
-    // eslint-disable-next-line no-await-in-loop
-    const shareKey = await client.getShareKeyFromMid({ showboxId: candidate.mid, boxType });
-    if (shareKey) return shareKey;
+  if (scored.length === 0) return null;
+
+  const candidates = await Promise.allSettled(
+    scored.slice(0, 3).map((c) => client.getShareKeyFromMid({ showboxId: c.mid, boxType }))
+  );
+  for (const r of candidates) {
+    if (r.status === 'fulfilled' && r.value) return r.value;
   }
   return null;
 }
@@ -400,12 +402,16 @@ async function resolveFromShowboxQuery(query, tmdbInfo) {
 
 /**
  * Resolve a FebBox share key for a TMDB-identified title.
- * Deduplicated via singleFlight and cached by TMDB id for fast repeat lookups.
+ * Only writes the winning shareKey into catalogCache to avoid race overwrites.
  */
-async function resolveShareKeyForTitle(tmdbInfo, { token = null, getAltTitles = null, proxyBase = null } = {}) {
+async function resolveShareKeyForTitle(
+  tmdbInfo,
+  { token = null, getAltTitles = null, proxyBase = null, season = null, episode = null, deadlineAt = null } = {}
+) {
   if (!tmdbInfo || !tmdbInfo.title) return null;
 
-  const tmdbCacheKey = tmdbInfo.tmdbId ? `share:tmdb:${tmdbInfo.tmdbType || 'movie'}:${tmdbInfo.tmdbId}` : null;
+  const normType = tmdbInfo.tmdbType === 'tv' || tmdbInfo.tmdbType === 'series' ? 'tv' : 'movie';
+  const tmdbCacheKey = tmdbInfo.tmdbId ? `share:tmdb:${normType}:${tmdbInfo.tmdbId}` : null;
   if (tmdbCacheKey) {
     const cachedShare = catalogCache.get(tmdbCacheKey);
     if (cachedShare) {
@@ -414,25 +420,29 @@ async function resolveShareKeyForTitle(tmdbInfo, { token = null, getAltTitles = 
     }
   }
 
-  const flightKey = tmdbCacheKey || `share:title:${tmdbInfo.tmdbType || 'movie'}:${normalizeTitle(tmdbInfo.title)}:${tmdbInfo.year || ''}`;
+  const flightKey = tmdbCacheKey || `share:title:${normType}:${normalizeTitle(tmdbInfo.title)}:${tmdbInfo.year || ''}`;
+  const isTimedOut = () => Boolean(deadlineAt && Date.now() >= deadlineAt);
+
   return singleFlight(flightKey, async () => {
     try {
-      const boxType = tmdbInfo.tmdbType === 'tv' ? BOX_TYPE.tv : BOX_TYPE.movie;
+      const boxType = normType === 'tv' ? BOX_TYPE.tv : BOX_TYPE.movie;
       let shareKey = null;
 
-      // Strategy 1: Public ID-mapping proxy -> FebCloud /mbp/to_share_page
-      const proxyMid = await resolveMidViaProxy(tmdbInfo, { proxyBase });
-      if (proxyMid) {
-        shareKey = await client.getShareKeyFromMid({ showboxId: proxyMid, boxType });
+      // Strategy 1: Parallel ID-mapping proxy -> FebCloud /mbp/to_share_page
+      if (!isTimedOut()) {
+        const proxyMid = await resolveMidViaProxy(tmdbInfo, { proxyBase, season, episode });
+        if (proxyMid) {
+          shareKey = await client.getShareKeyFromMid({ showboxId: proxyMid, boxType });
+        }
       }
 
       // Strategy 2: ShowBox public HTML search (primary title)
-      if (!shareKey && !isHostCoolingDown('www.showbox.media')) {
+      if (!shareKey && !isTimedOut() && !isHostCoolingDown('www.showbox.media')) {
         shareKey = await resolveFromShowboxQuery(tmdbInfo.title, tmdbInfo);
       }
 
-      // Strategy 2b: Lazy alternative titles (only if primary missed and ShowBox isn't blocked)
-      if (!shareKey && !isHostCoolingDown('www.showbox.media')) {
+      // Strategy 2b: Lazy alternative titles
+      if (!shareKey && !isTimedOut() && !isHostCoolingDown('www.showbox.media')) {
         const altTitles =
           Array.isArray(tmdbInfo.altTitles) && tmdbInfo.altTitles.length > 0
             ? tmdbInfo.altTitles
@@ -440,6 +450,7 @@ async function resolveShareKeyForTitle(tmdbInfo, { token = null, getAltTitles = 
               ? await getAltTitles()
               : [];
         for (const query of altTitles.filter((t) => t && t !== tmdbInfo.title)) {
+          if (isTimedOut()) break;
           // eslint-disable-next-line no-await-in-loop
           shareKey = await resolveFromShowboxQuery(query, tmdbInfo);
           if (shareKey) break;
@@ -447,7 +458,7 @@ async function resolveShareKeyForTitle(tmdbInfo, { token = null, getAltTitles = 
       }
 
       // Strategy 3: Authenticated first-party FebCloud search fallback
-      if (!shareKey && token) {
+      if (!shareKey && !isTimedOut() && token) {
         shareKey = await resolveShareKeyViaFebCloudSearch(tmdbInfo, token);
       }
 

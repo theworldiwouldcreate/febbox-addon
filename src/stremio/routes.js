@@ -6,12 +6,13 @@ const {
   parseSeriesId,
   convertImdbToTmdb,
   getTmdbDetails,
+  getTmdbRuntimeSec,
   getAlternativeTitles,
   getEffectiveTmdbApiKey,
 } = require('../metadata/tmdb');
 const catalog = require('../providers/febbox/catalog');
 const resolver = require('../providers/febbox/resolver');
-const { getQuota } = require('../providers/febbox/client');
+const { getQuota, getShareKeyFromMid } = require('../providers/febbox/client');
 const { FebBoxError } = require('../providers/febbox/types');
 const { redactError } = require('../security/redact');
 const { playbackCache } = require('../cache/ttlCache');
@@ -20,6 +21,7 @@ const logger = require('../logging/logger');
 const { DISPLAY_MODE, DEFAULT_DISPLAY_MODE, DISPLAY_MODE_VALUES, resolutionLabel, buildCleanTitle } = require('./displayMode');
 
 const PLAYBACK_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_PIPELINE_MS = 9500;
 const inFlightPlayback = new Map();
 
 function singleFlightPlayback(key, fn) {
@@ -49,22 +51,24 @@ const HLS_WARNING = '⚠ This stream may not work';
 function formatNameAndTitle(s, { displayMode, cleanTitle }) {
   const res = resolutionLabel(s.quality, s.filename);
   const hlsTag = s.isHls ? ' · HLS' : '';
+  const sourceNum = s.sourceCount > 1 && s.sourceIndex ? `#${s.sourceIndex}` : '';
+  const numPrefix = sourceNum ? `${sourceNum} ` : '';
 
   if (displayMode === DISPLAY_MODE.MINIMAL) {
-    return { name: res, title: '' };
+    return { name: `${numPrefix}${res}`, title: '' };
   }
   if (displayMode === DISPLAY_MODE.BALANCED) {
-    return { name: cleanTitle, title: res };
+    return { name: cleanTitle, title: `${numPrefix}${res}` };
   }
   if (displayMode === DISPLAY_MODE.STANDARD) {
     const extras = [s.size, ...(s.codecs || [])].filter(Boolean).join(' · ');
     return {
       name: cleanTitle,
-      title: [res + hlsTag, extras, s.isHls ? HLS_WARNING : null].filter(Boolean).join('\n'),
+      title: [`${numPrefix}${res}${hlsTag}`, extras, s.isHls ? HLS_WARNING : null].filter(Boolean).join('\n'),
     };
   }
   return {
-    name: `FebBox ${s.quality || ''}${hlsTag}`.trim(),
+    name: `FebBox ${sourceNum ? `${sourceNum} ` : ''}${s.quality || ''}${hlsTag}`.trim(),
     title: [cleanDisplayFilename(s.filename), [s.size, ...(s.codecs || [])].filter(Boolean).join(' · '), s.isHls ? HLS_WARNING : null]
       .filter(Boolean)
       .join('\n'),
@@ -74,13 +78,14 @@ function formatNameAndTitle(s, { displayMode, cleanTitle }) {
 function toStreamObjects(streams, { displayMode = DEFAULT_DISPLAY_MODE, cleanTitle = '' } = {}) {
   return streams.map((s) => {
     const { name, title } = formatNameAndTitle(s, { displayMode, cleanTitle });
+    const srcTag = s.sourceIndex ? `s${s.sourceIndex}-` : '';
     return {
       name,
       title,
       url: s.url,
       behaviorHints: {
         filename: s.filename,
-        bingeGroup: `febbox-${s.quality || 'unknown'}${s.isHls ? '-hls' : ''}`,
+        bingeGroup: `febbox-${srcTag}${s.quality || 'unknown'}${s.isHls ? '-hls' : ''}`,
         notWebReady: Boolean(s.isHls),
         ...(s.videoSizeBytes ? { videoSize: s.videoSizeBytes } : {}),
       },
@@ -125,16 +130,19 @@ async function streamHandler(req, res) {
     : resolver.DEFAULT_PLAYBACK_MODE;
   const displayMode = DISPLAY_MODE_VALUES.has(config.displayMode) ? config.displayMode : DEFAULT_DISPLAY_MODE;
 
+  const deadlineAt = Date.now() + MAX_PIPELINE_MS;
+
   try {
     if (type !== 'movie' && type !== 'series') {
       return res.json({ streams: [] });
     }
 
     const cleanId = String(id || '').replace(/\.json$/, '');
-    const { imdbId, tmdbId, season, episode } = parseSeriesId(cleanId);
+    const { imdbId, tmdbId, showboxId, season, episode } = parseSeriesId(cleanId);
     const hasImdb = Boolean(imdbId && imdbId.startsWith('tt'));
     const hasTmdb = Boolean(tmdbId && /^\d+$/.test(tmdbId));
-    if (!hasImdb && !hasTmdb) {
+    const hasShowbox = Boolean(showboxId && /^\d+$/.test(showboxId));
+    if (!hasImdb && !hasTmdb && !hasShowbox) {
       return res.json({ streams: [] });
     }
 
@@ -143,6 +151,9 @@ async function streamHandler(req, res) {
     let tmdbInfoOut = null;
     try {
       shareKey = await timed('discovery_total', async () => {
+        if (hasShowbox) {
+          return getShareKeyFromMid({ showboxId, boxType: type === 'series' ? 2 : 1 });
+        }
         const tmdbInfo = tmdbApiKey
           ? hasTmdb
             ? await getTmdbDetails(tmdbId, type, tmdbApiKey)
@@ -152,6 +163,9 @@ async function streamHandler(req, res) {
         if (!tmdbInfo) return null;
         return catalog.resolveShareKeyForTitle(tmdbInfo, {
           token: febboxToken,
+          season,
+          episode,
+          deadlineAt,
           getAltTitles: () => getAlternativeTitles(tmdbInfo.tmdbId, tmdbInfo.tmdbType, tmdbApiKey),
         });
       });
@@ -164,7 +178,7 @@ async function streamHandler(req, res) {
     }
 
     const cleanTitle = buildCleanTitle({
-      title: tmdbInfoOut && tmdbInfoOut.title,
+      title: (tmdbInfoOut && tmdbInfoOut.title) || (hasShowbox ? `ShowBox #${showboxId}` : null),
       year: tmdbInfoOut && tmdbInfoOut.year,
       type,
       season,
@@ -178,12 +192,17 @@ async function streamHandler(req, res) {
       return res.json({ streams: toStreamObjects(cached, { displayMode, cleanTitle }) });
     }
 
+    const runtimeSec =
+      resolver.PLAYBACK_MODE.DIRECT !== playbackMode && tmdbInfoOut && tmdbApiKey && process.env.NODE_ENV !== 'test'
+        ? await getTmdbRuntimeSec(tmdbInfoOut, season, episode, tmdbApiKey)
+        : tmdbInfoOut?.runtimeSec || null;
+
     const streams = await timed('playback_resolution_total', () =>
       singleFlightPlayback(cacheKey, async () => {
         const resolved =
           type === 'movie'
-            ? await resolver.resolveMovie({ token: febboxToken, shareKey, playbackMode })
-            : await resolver.resolveEpisode({ token: febboxToken, shareKey, season, episode, playbackMode });
+            ? await resolver.resolveMovie({ token: febboxToken, shareKey, playbackMode, runtimeSec })
+            : await resolver.resolveEpisode({ token: febboxToken, shareKey, season, episode, playbackMode, runtimeSec });
         playbackCache.set(cacheKey, resolved, PLAYBACK_CACHE_TTL_MS);
         return resolved;
       })

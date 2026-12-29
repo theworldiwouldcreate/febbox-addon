@@ -9,8 +9,6 @@ const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 const DEFAULT_TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
 const httpsAgent = process.env.NODE_ENV === 'test' ? undefined : new https.Agent({ keepAlive: true, maxSockets: 16 });
 
-// TMDB metadata (title/year/id, alternative titles) changes rarely once a
-// title exists — a long TTL is safe and cuts real per-request latency/cost.
 const TMDB_METADATA_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 
 function getEffectiveTmdbApiKey() {
@@ -24,13 +22,18 @@ function yearOf(dateStr) {
   return m ? Number(m[1]) : null;
 }
 
+function isTvMediaType(type) {
+  return type === 'series' || type === 'tv';
+}
+
 /**
- * Convert an IMDb id (Stremio's native id format, `tt1234567[:season:episode]`)
- * to a TMDB id/type. Uses TMDB's official, documented `find` endpoint.
+ * Convert an IMDb id (`tt1234567`) to a TMDB id/type.
+ * Accepts both `'series'` and `'tv'` for TV lookups so tv_results are matched properly.
  */
 async function convertImdbToTmdb(imdbId, expectedType, apiKey) {
   if (!imdbId || !imdbId.startsWith('tt') || !apiKey) return null;
-  const cacheKey = `tmdb:find:${imdbId}:${expectedType}`;
+  const wantTv = isTvMediaType(expectedType);
+  const cacheKey = `tmdb:find:${imdbId}:${wantTv ? 'tv' : 'movie'}`;
   const cached = catalogCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
@@ -39,14 +42,13 @@ async function convertImdbToTmdb(imdbId, expectedType, apiKey) {
     const resp = await timed('tmdb_find', () =>
       axios.get(url, {
         params: { api_key: apiKey, external_source: 'imdb_id' },
-        timeout: 6000,
+        timeout: 5500,
         httpsAgent,
         validateStatus: () => true,
       })
     );
     if (resp.status !== 200 || !resp.data) return null;
     const data = resp.data;
-    const wantTv = expectedType === 'series' || expectedType === 'tv';
     let result = null;
     if (wantTv && data.tv_results && data.tv_results.length > 0) {
       const r = data.tv_results[0];
@@ -73,7 +75,7 @@ async function convertImdbToTmdb(imdbId, expectedType, apiKey) {
  */
 async function getTmdbDetails(tmdbId, expectedType, apiKey) {
   if (!tmdbId || !apiKey) return null;
-  const wantTv = expectedType === 'series' || expectedType === 'tv';
+  const wantTv = isTvMediaType(expectedType);
   const kind = wantTv ? 'tv' : 'movie';
   const cacheKey = `tmdb:detail:${tmdbId}:${kind}`;
   const cached = catalogCache.get(cacheKey);
@@ -84,7 +86,7 @@ async function getTmdbDetails(tmdbId, expectedType, apiKey) {
     const resp = await timed('tmdb_detail', () =>
       axios.get(url, {
         params: { api_key: apiKey },
-        timeout: 6000,
+        timeout: 5500,
         httpsAgent,
         validateStatus: () => true,
       })
@@ -93,11 +95,17 @@ async function getTmdbDetails(tmdbId, expectedType, apiKey) {
     const r = resp.data;
     const title = wantTv ? r.name || r.original_name : r.title || r.original_title;
     if (!title) return null;
+    const runtimeMin = wantTv
+      ? Array.isArray(r.episode_run_time) && r.episode_run_time.length > 0
+        ? Number(r.episode_run_time[0])
+        : Number(r.last_episode_to_air?.runtime) || null
+      : Number(r.runtime) || null;
     const result = {
       tmdbId: String(r.id || tmdbId),
       tmdbType: kind,
       title,
       year: yearOf(wantTv ? r.first_air_date : r.release_date),
+      ...(runtimeMin && Number.isFinite(runtimeMin) ? { runtimeSec: Math.round(runtimeMin * 60) } : {}),
     };
     catalogCache.set(cacheKey, result, TMDB_METADATA_TTL_MS);
     return result;
@@ -107,21 +115,58 @@ async function getTmdbDetails(tmdbId, expectedType, apiKey) {
 }
 
 /**
- * Fetch romanized/Latin-script alternative titles for a TMDB movie/tv
- * entry. Uses TMDB's official, documented `alternative_titles` endpoint.
- * @returns {Promise<string[]>} deduped, ASCII-only alternative titles
+ * Resolve runtime in seconds for HLS bandwidth * duration fallback size estimation.
+ * Handles TV episode lookup when `/find` omits `episode_run_time`.
  */
-async function getAlternativeTitles(tmdbId, tmdbType, apiKey) {
-  if (!tmdbId || !apiKey) return [];
-  const cacheKey = `tmdb:alt:${tmdbId}:${tmdbType}`;
+async function getTmdbRuntimeSec(tmdbInfo, season, episode, apiKey) {
+  if (!tmdbInfo || !tmdbInfo.tmdbId || !apiKey) return null;
+  if (tmdbInfo.runtimeSec && Number.isFinite(tmdbInfo.runtimeSec)) return tmdbInfo.runtimeSec;
+
+  const wantTv = isTvMediaType(tmdbInfo.tmdbType);
+  const cacheKey =
+    wantTv && season && episode
+      ? `tmdb:runtime:tv:${tmdbInfo.tmdbId}:${season}:${episode}`
+      : `tmdb:runtime:${wantTv ? 'tv' : 'movie'}:${tmdbInfo.tmdbId}`;
   const cached = catalogCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  const kind = tmdbType === 'tv' ? 'tv' : 'movie';
+  try {
+    if (wantTv && season && episode) {
+      const epUrl = `${TMDB_BASE_URL}/tv/${encodeURIComponent(tmdbInfo.tmdbId)}/season/${Number(season)}/episode/${Number(episode)}`;
+      const epResp = await axios.get(epUrl, {
+        params: { api_key: apiKey },
+        timeout: 3500,
+        httpsAgent,
+        validateStatus: () => true,
+      });
+      const epMin = Number(epResp.data?.runtime);
+      if (epResp.status === 200 && Number.isFinite(epMin) && epMin > 0) {
+        const sec = Math.round(epMin * 60);
+        catalogCache.set(cacheKey, sec, TMDB_METADATA_TTL_MS);
+        return sec;
+      }
+    }
+
+    const details = await getTmdbDetails(tmdbInfo.tmdbId, tmdbInfo.tmdbType, apiKey);
+    const sec = details?.runtimeSec || null;
+    catalogCache.set(cacheKey, sec, TMDB_METADATA_TTL_MS);
+    return sec;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function getAlternativeTitles(tmdbId, tmdbType, apiKey) {
+  if (!tmdbId || !apiKey) return [];
+  const kind = isTvMediaType(tmdbType) ? 'tv' : 'movie';
+  const cacheKey = `tmdb:alt:${tmdbId}:${kind}`;
+  const cached = catalogCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
   const url = `${TMDB_BASE_URL}/${kind}/${tmdbId}/alternative_titles`;
   try {
     const resp = await timed('tmdb_alt_titles', () =>
-      axios.get(url, { params: { api_key: apiKey }, timeout: 6000, httpsAgent, validateStatus: () => true })
+      axios.get(url, { params: { api_key: apiKey }, timeout: 5500, httpsAgent, validateStatus: () => true })
     );
     if (resp.status !== 200 || !resp.data) return [];
     const raw = resp.data.titles || resp.data.results || [];
@@ -130,7 +175,7 @@ async function getAlternativeTitles(tmdbId, tmdbType, apiKey) {
     const out = [];
     for (const t of raw) {
       const title = (t && t.title) || '';
-      if (!isAscii(title)) continue; // skip non-Latin scripts, unmatchable by string-similarity anyway
+      if (!isAscii(title)) continue;
       const key = title.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
@@ -144,8 +189,8 @@ async function getAlternativeTitles(tmdbId, tmdbType, apiKey) {
 }
 
 /**
- * Parse a Stremio media id into { imdbId, tmdbId, season, episode }.
- * Supports `tt1234567`, `tt1234567:1:2`, `tmdb:12345`, `tmdb:12345:1:2`.
+ * Parse a Stremio media id into { imdbId, tmdbId, showboxId, season, episode }.
+ * Supports `tt1234567[:1:2]`, `tmdb:12345[:1:2]`, and `sb:4059[:1:2]`.
  */
 function parseSeriesId(stremioId) {
   const raw = String(stremioId || '').replace(/\.json$/, '');
@@ -154,6 +199,16 @@ function parseSeriesId(stremioId) {
     return {
       imdbId: null,
       tmdbId: parts[1],
+      showboxId: null,
+      season: parts[2] ? Number(parts[2]) : null,
+      episode: parts[3] ? Number(parts[3]) : null,
+    };
+  }
+  if (parts[0] === 'sb' && parts[1]) {
+    return {
+      imdbId: null,
+      tmdbId: null,
+      showboxId: parts[1],
       season: parts[2] ? Number(parts[2]) : null,
       episode: parts[3] ? Number(parts[3]) : null,
     };
@@ -161,6 +216,7 @@ function parseSeriesId(stremioId) {
   return {
     imdbId: parts[0] || '',
     tmdbId: null,
+    showboxId: null,
     season: parts[1] ? Number(parts[1]) : null,
     episode: parts[2] ? Number(parts[2]) : null,
   };
@@ -169,6 +225,7 @@ function parseSeriesId(stremioId) {
 module.exports = {
   convertImdbToTmdb,
   getTmdbDetails,
+  getTmdbRuntimeSec,
   getAlternativeTitles,
   parseSeriesId,
   getEffectiveTmdbApiKey,

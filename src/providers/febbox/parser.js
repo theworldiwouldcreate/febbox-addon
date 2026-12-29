@@ -2,22 +2,45 @@
 
 const cheerio = require('cheerio');
 
-/** Parse a normalized quality label ("1080p", "720p", ...) from free text. */
-function parseQualityFromLabel(label) {
-  if (!label) return 'ORG';
-  const l = String(label).toLowerCase();
-  if (l.includes('2160p') || l.includes('2160') || l.includes('4k') || l.includes('uhd')) return '2160p';
-  if (l.includes('1440p') || l.includes('1440') || l.includes('2k')) return '1440p';
-  if (l.includes('1080p') || l.includes('1080')) return '1080p';
+function isHlsUrl(url) {
+  return /\.m3u8(\?|$)/i.test(String(url || ''));
+}
+
+function extractQualityFromUrl(url) {
+  if (!url) return '';
+  try {
+    const u = new URL(url, 'https://www.febcloud.com');
+    return u.searchParams.get('quality') || u.searchParams.get('q') || u.searchParams.get('res') || '';
+  } catch (e) {
+    const m = String(url).match(/[?&](?:quality|q|res)=([^&#]+)/i);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+}
+
+/**
+ * Parse a normalized quality label ("2160p", "1080p", "720p", ...) from free text / URL params.
+ * HLS URLs without an explicit resolution map to 'Unknown' (never mislabeled as 'ORG').
+ */
+function parseQualityFromLabel(label, { isHls = false, url = '' } = {}) {
+  const urlHint = url ? extractQualityFromUrl(url) : '';
+  const combined = [label, urlHint].filter(Boolean).join(' ');
+  const urlIsHls = isHls || isHlsUrl(url);
+
+  if (!combined) return urlIsHls ? 'Unknown' : 'ORG';
+  const l = String(combined).toLowerCase();
+  if (!urlIsHls && (/\borg\b/i.test(l) || l.includes('original'))) return 'ORG';
+  if (l.includes('2160p') || l.includes('2160') || /\b4k\b/.test(l) || l.includes('uhd')) return '2160p';
+  if (l.includes('1440p') || l.includes('1440') || /\b2k\b/.test(l)) return '1440p';
+  if (l.includes('1080p') || l.includes('1080') || /\bfhd\b/.test(l)) return '1080p';
   if (l.includes('720p') || l.includes('720')) return '720p';
   if (l.includes('480p') || l.includes('480')) return '480p';
   if (l.includes('360p') || l.includes('360')) return '360p';
-  if (l.includes('hd')) return '720p';
-  if (l.includes('sd')) return '480p';
-  return 'ORG';
+  if (l.includes('240p') || l.includes('240')) return '240p';
+  if (/\bhd\b/.test(l)) return '720p';
+  if (/\bsd\b/.test(l)) return '480p';
+  return urlIsHls ? 'Unknown' : 'ORG';
 }
 
-/** Extract codec/audio tags from a filename or version string. */
 function extractCodecDetails(text) {
   if (!text || typeof text !== 'string') return [];
   const details = new Set();
@@ -51,7 +74,6 @@ function extractCodecDetails(text) {
   return Array.from(details);
 }
 
-/** Parse a human size string ("1.2 GB") to bytes, MAX_SAFE_INTEGER if unknown (sorts last). */
 function parseSizeToBytes(sizeString) {
   if (typeof sizeString === 'number' && Number.isFinite(sizeString) && sizeString > 0) {
     return Math.floor(sizeString);
@@ -69,9 +91,17 @@ function parseSizeToBytes(sizeString) {
   return Number.MAX_SAFE_INTEGER;
 }
 
-const QUALITY_ORDER = { '2160p': 0, '1440p': 1, '1080p': 2, '720p': 3, '480p': 4, '360p': 5, ORG: 6 };
+function formatBytesLabel(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0 || bytes >= Number.MAX_SAFE_INTEGER) return undefined;
+  const gb = bytes / (1024 ** 3);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / (1024 ** 2);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
-/** Sort streams best-quality (and largest size) first. */
+const QUALITY_ORDER = { '2160p': 0, '1440p': 1, '1080p': 2, '720p': 3, '480p': 4, '360p': 5, '240p': 6, ORG: 7, Unknown: 8 };
+
 function sortStreamsByQuality(streams) {
   return [...streams].sort((a, b) => {
     const oa = QUALITY_ORDER[a.quality] ?? 10;
@@ -81,11 +111,26 @@ function sortStreamsByQuality(streams) {
   });
 }
 
+function normalizeCandidateUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  let u = rawUrl
+    .replace(/&amp;/g, '&')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\\//g, '/')
+    .trim();
+  if (u.startsWith('//')) u = `https:${u}`;
+  return /^https?:\/\//i.test(u) ? u : '';
+}
+
+function filterExplicitHlsMasterRows(items) {
+  const hasExplicitHls = items.some((item) => isHlsUrl(item.url) && item.quality && item.quality !== 'Unknown');
+  if (!hasExplicitHls) return items;
+  return items.filter((item) => !(isHlsUrl(item.url) && item.quality === 'Unknown'));
+}
+
 /**
- * Parse `.file_quality` HTML or `/file/player` JSON/escaped HTML into
- * structured link objects.
- * @param {string} raw
- * @returns {Array<{url:string, quality:string, name?:string, size?:string, speed?:string}>}
+ * Parse `.file_quality` HTML, `/file/player` JSON (`quality_list`, `sources`,
+ * `file_quality_list`, `data.list`, `list`), and embedded player JS objects.
  */
 function parseQualityListHtml(raw) {
   if (!raw || typeof raw !== 'string') return [];
@@ -93,32 +138,48 @@ function parseQualityListHtml(raw) {
   const out = [];
   const seenUrls = new Set();
 
-  // Check if `/file/player` returned JSON with quality list entries
+  const pushCandidate = (urlRaw, qualityHint, nameHint, sizeHint, speedHint) => {
+    const url = normalizeCandidateUrl(urlRaw);
+    if (!url || seenUrls.has(url)) return;
+    seenUrls.add(url);
+    const hls = isHlsUrl(url);
+    out.push({
+      url,
+      quality: parseQualityFromLabel(qualityHint || nameHint, { isHls: hls, url }),
+      name: nameHint ? String(nameHint).trim() : undefined,
+      size: sizeHint ? String(sizeHint).trim() : undefined,
+      speed: speedHint ? String(speedHint).trim() : undefined,
+    });
+  };
+
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       const parsed = JSON.parse(trimmed);
-      const list = Array.isArray(parsed?.data?.list)
-        ? parsed.data.list
-        : Array.isArray(parsed?.list)
-          ? parsed.list
-          : [];
-      for (const q of list) {
-        const url = q?.url || q?.file_url || q?.src;
-        if (!url || typeof url !== 'string' || seenUrls.has(url)) continue;
-        seenUrls.add(url);
-        out.push({
-          url,
-          quality: parseQualityFromLabel(q.quality || q.name || q.label),
-          name: q.name || undefined,
-          size: q.size || q.file_size || undefined,
-        });
+      const list =
+        (Array.isArray(parsed) && parsed) ||
+        parsed?.quality_list ||
+        parsed?.file_quality_list ||
+        parsed?.sources ||
+        parsed?.data?.quality_list ||
+        parsed?.data?.file_quality_list ||
+        parsed?.data?.sources ||
+        parsed?.data?.list ||
+        parsed?.list ||
+        [];
+      if (Array.isArray(list)) {
+        for (const q of list) {
+          const url = q?.url || q?.file_url || q?.download_url || q?.src || q?.file;
+          pushCandidate(url, q?.quality || q?.label || q?.res || q?.name, q?.name, q?.size || q?.file_size);
+        }
       }
-      if (out.length > 0) return out;
-      if (typeof parsed?.html === 'string') {
-        return parseQualityListHtml(parsed.html);
+      if (typeof parsed?.html === 'string' && parsed.html.trim()) {
+        for (const item of parseQualityListHtml(parsed.html)) {
+          pushCandidate(item.url, item.quality, item.name, item.size, item.speed);
+        }
       }
+      if (out.length > 0) return filterExplicitHlsMasterRows(out);
     } catch (e) {
-      // Fall through to HTML parsing
+      // Fall through to HTML / JS extraction
     }
   }
 
@@ -126,27 +187,27 @@ function parseQualityListHtml(raw) {
   const $ = cheerio.load(unescaped);
   $('.file_quality').each((_, el) => {
     const $el = $(el);
-    let url = $el.attr('data-url');
-    if (!url) return;
-    if (url.startsWith('//')) url = `https:${url}`;
-    if (seenUrls.has(url)) return;
-    seenUrls.add(url);
-    out.push({
-      url,
-      quality: parseQualityFromLabel($el.attr('data-quality') || $el.find('.name').text()),
-      name: $el.find('.name').text().trim() || undefined,
-      size: $el.find('.size').text().trim() || undefined,
-      speed: $el.find('.speed span').text().trim() || undefined,
-    });
+    pushCandidate(
+      $el.attr('data-url'),
+      $el.attr('data-quality') || $el.find('.name').text(),
+      $el.find('.name').text(),
+      $el.find('.size').text(),
+      $el.find('.speed span').text()
+    );
   });
-  return out;
+
+  if (out.length === 0) {
+    // Embedded player JS objects: { url: "...", quality: "..." } or { file: "...", label: "..." }
+    const objRe = /["']?(?:url|file|src)["']?\s*:\s*["'](https?:\/\/[^"']+)["'](?:[^}]{0,200}?["']?(?:quality|label|res)["']?\s*:\s*["']([^"']+)["'])?/gi;
+    let m;
+    while ((m = objRe.exec(unescaped)) !== null) {
+      pushCandidate(m[1], m[2] || '', '', undefined, undefined);
+    }
+  }
+
+  return filterExplicitHlsMasterRows(out);
 }
 
-/**
- * Match a filename against a season/episode pattern.
- * Supports S01E02, S1E2, 1x02, Season 1 Episode 2, and (when inside a
- * matching season folder) E02 / Ep 02.
- */
 function matchesEpisode(filename, season, episode, { inSeasonFolder = false } = {}) {
   if (!filename || season == null || episode == null) return false;
   const sNum = Number(season);
@@ -166,9 +227,11 @@ function matchesEpisode(filename, season, episode, { inSeasonFolder = false } = 
 }
 
 module.exports = {
+  isHlsUrl,
   parseQualityFromLabel,
   extractCodecDetails,
   parseSizeToBytes,
+  formatBytesLabel,
   sortStreamsByQuality,
   parseQualityListHtml,
   matchesEpisode,
